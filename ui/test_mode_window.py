@@ -154,6 +154,7 @@ def _build_test_inventory():
 
 
 def _write_pcf8575_word(bus, value):
+    value &= config.PCF8575_REGISTER_MASK
     message = i2c_msg.write(
         config.PCF8575_ADDR,
         (value & 0xFF, (value >> 8) & 0xFF),
@@ -202,9 +203,13 @@ class _PCF8575HoldWorker(QThread):
                 try:
                     _write_pcf8575_word(bus, config.PCF8575_SAFE_STATE)
                     if not self._release_requested.is_set():
-                        active_state = (
-                            config.PCF8575_SAFE_STATE | (1 << self.channel)
-                        )
+                        bit_mask = 1 << self.channel
+                        active_state = config.PCF8575_SAFE_STATE
+                        active_bit_high = not config.PCF8575_RELAY_ACTIVE_LOW
+                        if active_bit_high:
+                            active_state |= bit_mask
+                        else:
+                            active_state &= ~bit_mask
                         _write_pcf8575_word(bus, active_state)
                         self.activated.emit(self.channel)
                         timed_out = not self._release_requested.wait(
@@ -625,6 +630,19 @@ class TestModeWindow(QDialog):
             return
 
         parent_window = self.parent()
+        hardware_outputs = getattr(parent_window, "hardware_outputs", None)
+        if (
+            hardware_outputs is None
+            or hardware_outputs.simulation_only
+            or not hardware_outputs.ss_enabled
+        ):
+            self.result_label.setText(
+                "Prueba de relé bloqueada: el PCF8575 físico o S/S no está "
+                "inicializado. Las demás pruebas siguen disponibles."
+            )
+            self.result_label.setStyleSheet(f"color: {ERROR};")
+            return
+
         process_worker = getattr(parent_window, "worker", None)
         if process_worker is not None and process_worker.isRunning():
             self.result_label.setText(
@@ -690,6 +708,16 @@ class TestModeWindow(QDialog):
         )
         if not success:
             self._output_state_unknown = True
+            hardware_outputs = getattr(self.parent(), "hardware_outputs", None)
+            if hardware_outputs is not None:
+                try:
+                    hardware_outputs.habilitar_ss(False)
+                except (OSError, RuntimeError, ValueError):
+                    self.result_label.setText(
+                        f"{message} No se pudo confirmar el corte de S/S."
+                    )
+                    self.result_label.setStyleSheet(f"color: {ERROR};")
+                    return
         self.result_label.setText(message)
         self.result_label.setStyleSheet(
             f"color: {SUCCESS};" if success else f"color: {ERROR};"
@@ -714,6 +742,18 @@ class TestModeWindow(QDialog):
         )
 
     def closeEvent(self, event):
+        hardware_outputs = getattr(self.parent(), "hardware_outputs", None)
+        if hardware_outputs is not None:
+            try:
+                hardware_outputs.habilitar_ss(False)
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.result_label.setText(
+                    f"No se pudo confirmar S/S deshabilitada: {exc}"
+                )
+                self.result_label.setStyleSheet(f"color: {ERROR};")
+                event.ignore()
+                return
+
         workers = [
             self._i2c_worker,
             self._pulse_worker,

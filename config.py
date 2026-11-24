@@ -118,9 +118,9 @@ VFD_OUTPUT_FREQUENCY_SCALE_HZ = 0.01
 I2C_BUS = 1
 PCF8575_ADDR = 0x20
 PCF8575_REGISTER_MASK = 0xFFFF
-# La etapa PCF8575 -> ULN2803 activa el driver con nivel alto en su entrada.
-# Nivel bajo mantiene apagado el ULN; confirmar el comportamiento final del
-# módulo de relés y las cargas antes de habilitar una puesta en marcha real.
+# Con S/S del módulo de relés a +3,3 V, un nivel alto del PCF8575 satura el
+# ULN2803 y activa el canal; nivel bajo deja el ULN en corte. Por eso el
+# estado de reposo y apagado de los relés es 0x0000.
 PCF8575_SAFE_STATE = 0x0000
 PCF8575_RELAY_ACTIVE_LOW = False
 
@@ -158,6 +158,8 @@ GPIO_ENCODER_B = 26
 GPIO_OPTICO = 24
 GPIO_ESTOP = 17
 GPIO_DOOR_SW = 27
+GPIO_SS_ENABLE = 18
+SS_ENABLE_ACTIVE_LOW = True
 GPIO_PULL_UP = True
 
 BOUNCE_OPTICO = 0.005  # s; preservar pulsos rápidos del tacómetro.

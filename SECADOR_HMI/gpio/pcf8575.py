@@ -1,54 +1,90 @@
 # -*- coding: utf-8 -*-
+"""Control físico del PCF8575 con inicialización en estado seguro."""
+
 import logging
+
 import config
 
 try:
     import smbus2
-    I2C_AVAILABLE = True
-except ImportError:
-    I2C_AVAILABLE = False
-    logging.warning("[PCF8575] smbus2 no detectado. Modo SIMULACIÓN activo.")
+except ImportError as exc:
+    smbus2 = None
+    _SMBUS_IMPORT_ERROR = str(exc)
+else:
+    _SMBUS_IMPORT_ERROR = ""
+
 
 class PCF8575OutputController:
-    """
-    Maneja las 16 salidas a través del PCF8575 y ULN2803.
-    Recuerda: Los ULN2803 invierten la lógica. 
-    Bit 0 = Relé ON | Bit 1 = Relé OFF.
-    """
-    def __init__(self, bus_id=config.I2C_BUS_ID, address=config.PCF8575_I2C_ADDR):
-        self.address = address
-        self.state_mask = 0xFFFF  # Todos los relés apagados
-        self.bus = None
+    """Controla salidas y apaga todos los relés al abrir el bus I2C."""
 
-        if I2C_AVAILABLE:
-            try:
-                self.bus = smbus2.SMBus(bus_id)
-                self.apagar_todo()
-            except Exception as e:
-                logging.error(f"[PCF8575] Error al conectar bus I2C: {e}")
+    def __init__(
+        self,
+        bus_id=config.I2C_BUS_ID,
+        address=config.PCF8575_I2C_ADDR,
+    ):
+        if smbus2 is None:
+            raise RuntimeError(f"smbus2 no está disponible: {_SMBUS_IMPORT_ERROR}")
+
+        self.address = address
+        self.bus_id = bus_id
+        self.state_mask = config.PCF8575_SAFE_STATE
+        self.bus = smbus2.SMBus(bus_id)
+        try:
+            self.apagar_todo()
+        except Exception:
+            self.bus.close()
+            self.bus = None
+            raise
+
+        logging.info(
+            "[PCF8575] Bus %s, dirección 0x%02X inicializados; "
+            "estado seguro escrito: 0x%04X",
+            self.bus_id,
+            self.address,
+            self.state_mask,
+        )
 
     def set_canal(self, canal: int, activar: bool):
-        if not (0 <= canal <= 15):
+        if not 0 <= canal <= 15:
             return
+        if not isinstance(activar, bool):
+            raise TypeError("activar debe ser bool.")
 
-        if activar:
-            self.state_mask &= ~(1 << canal) # 0 activa relé vía ULN
+        bit_mask = 1 << canal
+        bit_high = activar != config.PCF8575_RELAY_ACTIVE_LOW
+        state_mask = self.state_mask
+        if bit_high:
+            state_mask |= bit_mask
         else:
-            self.state_mask |= (1 << canal)  # 1 apaga relé vía ULN
-
-        self._escribir()
+            state_mask &= ~bit_mask
+        self._escribir(state_mask & config.PCF8575_REGISTER_MASK)
+        return self.state_mask
 
     def apagar_todo(self):
-        self.state_mask = 0xFFFF
-        self._escribir()
+        self._escribir(
+            config.PCF8575_SAFE_STATE & config.PCF8575_REGISTER_MASK
+        )
+        return self.state_mask
 
-    def _escribir(self):
-        if self.bus and I2C_AVAILABLE:
-            try:
-                byte_low = self.state_mask & 0xFF
-                byte_high = (self.state_mask >> 8) & 0xFF
-                self.bus.write_i2c_block_data(self.address, byte_low, [byte_high])
-            except Exception as e:
-                logging.error(f"[PCF8575] Error escritura I2C: {e}")
-        else:
-            logging.info(f"[SIMULACIÓN PCF8575] Estado bits: {self.state_mask:016b}")
+    def _escribir(self, state_mask):
+        if self.bus is None:
+            raise RuntimeError("El bus I2C del PCF8575 está cerrado.")
+        if not 0 <= state_mask <= config.PCF8575_REGISTER_MASK:
+            raise ValueError(f"Máscara PCF8575 fuera de rango: {state_mask}")
+
+        message = smbus2.i2c_msg.write(
+            self.address,
+            (state_mask & 0xFF, (state_mask >> 8) & 0xFF),
+        )
+        self.bus.i2c_rdwr(message)
+        self.state_mask = state_mask
+
+    def close(self):
+        if self.bus is None:
+            return
+        bus = self.bus
+        try:
+            self.apagar_todo()
+        finally:
+            self.bus = None
+            bus.close()

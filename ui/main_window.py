@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import logging
 import serial
 import minimalmodbus
 from collections import deque
@@ -10,7 +11,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QFrame, QDialog, QComboBox, 
     QMessageBox, QDoubleSpinBox, QGroupBox
 )
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QThread, Qt, QTimer, Signal
 
 import config
 from ui.theme import (
@@ -33,7 +34,53 @@ from ui.dialog_etapa import EtapaConfirmDialog
 from ui.event_windows import AlarmWindow, HistoryWindow
 from ui.test_mode_window import TestModeWindow
 from ui.variables_window import VariablesWindow
+from gpio.pcf8575 import PCF8575HardwareController
 from gpio.state_machine import LiofilizadoraWorker
+
+
+class _PrepareRelayTestWorker(QThread):
+    completed = Signal(bool, str)
+
+    def __init__(self, outputs, parent=None):
+        super().__init__(parent)
+        self.outputs = outputs
+
+    def run(self):
+        try:
+            self.outputs.apagar_todo()
+            if not self.outputs.simulation_only:
+                if not self.outputs.habilitar_ss(True):
+                    raise RuntimeError(
+                        "S/S no se habilitó: el PCF8575 no está en estado seguro."
+                    )
+        except (OSError, RuntimeError, ValueError) as exc:
+            try:
+                self.outputs.habilitar_ss(False)
+            except (OSError, RuntimeError, ValueError):
+                logging.exception("No se pudo cortar S/S tras fallar la preparación.")
+            self.completed.emit(False, str(exc))
+            return
+        self.completed.emit(True, "")
+
+
+class _PCF8575SafetyWorker(QThread):
+    completed = Signal(bool, str)
+
+    def __init__(self, outputs, close_after, parent=None):
+        super().__init__(parent)
+        self.outputs = outputs
+        self.close_after = close_after
+
+    def run(self):
+        try:
+            if self.close_after:
+                self.outputs.close()
+            else:
+                self.outputs.apagar_todo()
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.completed.emit(False, str(exc))
+            return
+        self.completed.emit(True, "")
 
 
 class ConfigDialog(QDialog):
@@ -219,8 +266,18 @@ class SetPointDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, hardware_outputs=None):
         super().__init__()
+        self.hardware_outputs = (
+            hardware_outputs
+            if hardware_outputs is not None
+            else PCF8575HardwareController()
+        )
+        self._prepare_relay_test_worker = None
+        self._safety_worker = None
+        self._close_requested = False
+        self._shutdown_complete = False
+
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(DIALOG_STYLESHEET)
@@ -528,11 +585,75 @@ class MainWindow(QMainWindow):
         self.history_window.activateWindow()
 
     def abrir_modo_pruebas(self):
+        if self.test_mode_window is not None and self.test_mode_window.isVisible():
+            self.test_mode_window.raise_()
+            self.test_mode_window.activateWindow()
+            return
+        if self.worker.isRunning():
+            QMessageBox.warning(
+                self,
+                "Proceso en ejecución",
+                "Detén primero la secuencia antes de habilitar S/S para PRUEBAS.",
+            )
+            return
+        if (
+            self._prepare_relay_test_worker is not None
+            and self._prepare_relay_test_worker.isRunning()
+        ):
+            return
+        try:
+            self.hardware_outputs.habilitar_ss(False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logging.exception("No se pudo deshabilitar S/S antes de PRUEBAS.")
+            QMessageBox.critical(
+                self,
+                "Error de seguridad GPIO",
+                f"No se pudo deshabilitar S/S en BCM "
+                f"{config.GPIO_SS_ENABLE}: {exc}",
+            )
+            return
+
+        self.lbl_estado_proceso.setText("●  PREPARANDO SALIDAS")
+        self._prepare_relay_test_worker = _PrepareRelayTestWorker(
+            self.hardware_outputs,
+            self,
+        )
+        self._prepare_relay_test_worker.completed.connect(
+            self._relay_test_prepared
+        )
+        self._prepare_relay_test_worker.finished.connect(
+            self._prepare_relay_test_finished
+        )
+        self._prepare_relay_test_worker.start()
+
+    def _relay_test_prepared(self, success, error):
+        if not success:
+            self.lbl_estado_proceso.setText("●  SALIDAS DESHABILITADAS")
+            QMessageBox.critical(
+                self,
+                "Error de seguridad I2C",
+                f"No se pudo preparar el PCF8575/S/S para PRUEBAS: {error}",
+            )
+            return
         if self.test_mode_window is None:
             self.test_mode_window = TestModeWindow(self)
+            self.test_mode_window.finished.connect(self._relay_test_closed)
+        mode = (
+            "PRUEBAS — SIMULACIÓN"
+            if self.hardware_outputs.simulation_only
+            else "PRUEBAS — S/S HABILITADA"
+        )
+        self.lbl_estado_proceso.setText(f"●  {mode}")
         self.test_mode_window.show()
         self.test_mode_window.raise_()
         self.test_mode_window.activateWindow()
+
+    def _prepare_relay_test_finished(self):
+        self._prepare_relay_test_worker = None
+
+    def _relay_test_closed(self, _result):
+        self.lbl_estado_proceso.setText("●  REPOSO")
+        self._request_safe_shutdown()
 
     @staticmethod
     def _event_timestamp():
@@ -555,6 +676,11 @@ class MainWindow(QMainWindow):
         if state_text != self._last_recorded_state:
             self._record_history("Estado", state_text, state_text)
             self._last_recorded_state = state_text
+        if any(
+            term in state_text.lower()
+            for term in ("emergencia", "abortado", "falla", "fallo")
+        ):
+            self._request_safe_shutdown()
         self.actualizar_estado_barra(state_text)
 
     def registrar_alerta(self, message):
@@ -564,6 +690,8 @@ class MainWindow(QMainWindow):
             if any(term in message.lower() for term in ("falla", "emergencia", "interlock"))
             else "AVISO"
         )
+        if severity == "ALTA":
+            self._request_safe_shutdown()
         record = {
             "id": self._next_alarm_id,
             "timestamp": self._event_timestamp(),
@@ -643,7 +771,14 @@ class MainWindow(QMainWindow):
             ("GPIO", "Sensor óptico inicializado", self.worker.sensor_optico.sensor is not None, ""),
             ("I2C", "Bus", config.I2C_BUS_ID, ""),
             ("I2C", "Dirección PCF8575", f"0x{config.PCF8575_I2C_ADDR:02X}", ""),
-            ("I2C", "PCF8575 inicializado", self.worker.outputs.bus is not None, ""),
+            (
+                "I2C",
+                "PCF8575 físico inicializado",
+                not self.hardware_outputs.simulation_only,
+                "",
+            ),
+            ("GPIO", "Habilitación S/S", config.GPIO_SS_ENABLE, "BCM"),
+            ("GPIO", "S/S habilitada", self.hardware_outputs.ss_enabled, ""),
         ])
 
         output_mask = self.worker.outputs.state_mask
@@ -670,10 +805,24 @@ class MainWindow(QMainWindow):
 
     def iniciar_proceso_secado(self):
         if not self.worker.isRunning():
+            if (
+                self._prepare_relay_test_worker is not None
+                and self._prepare_relay_test_worker.isRunning()
+            ) or (
+                self.test_mode_window is not None
+                and self.test_mode_window.isVisible()
+            ):
+                QMessageBox.warning(
+                    self,
+                    "Pruebas activas",
+                    "Cierra PRUEBAS antes de iniciar la secuencia de proceso.",
+                )
+                return
             self._record_history("Operación", "Inicio de proceso solicitado")
             self.worker.start()
 
     def detener_proceso(self):
+        self._request_safe_shutdown()
         if self.worker.isRunning():
             self._record_history("Operación", "Parada solicitada por el operador")
             self.worker.detener()
@@ -718,3 +867,64 @@ class MainWindow(QMainWindow):
             self.setFixedSize(config.WINDOW_WIDTH, config.WINDOW_HEIGHT)
         else:
             self.showFullScreen()
+
+    def closeEvent(self, event):
+        if self.test_mode_window is not None and self.test_mode_window.isVisible():
+            self.test_mode_window.close()
+            if self.test_mode_window.isVisible():
+                event.ignore()
+                return
+
+        if self._shutdown_complete:
+            event.accept()
+            return
+
+        event.ignore()
+        self._close_requested = True
+        self._request_safe_shutdown(close_after=True)
+
+    def _request_safe_shutdown(self, close_after=False):
+        try:
+            self.hardware_outputs.habilitar_ss(False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logging.exception("No se pudo cortar S/S en BCM %s.", config.GPIO_SS_ENABLE)
+            QMessageBox.critical(
+                self,
+                "Error de seguridad GPIO",
+                f"No se pudo confirmar S/S deshabilitada en BCM "
+                f"{config.GPIO_SS_ENABLE}: {exc}",
+            )
+
+        if close_after:
+            self._close_requested = True
+
+        if self._safety_worker is not None and self._safety_worker.isRunning():
+            return
+
+        self._safety_worker = _PCF8575SafetyWorker(
+            self.hardware_outputs,
+            close_after=close_after,
+            parent=self,
+        )
+        self._safety_worker.completed.connect(self._safety_operation_completed)
+        self._safety_worker.finished.connect(self._safety_worker_finished)
+        self._safety_worker.start()
+
+    def _safety_operation_completed(self, success, error):
+        if not success:
+            logging.error("Falló la operación segura del PCF8575: %s", error)
+            QMessageBox.critical(
+                self,
+                "Error de seguridad I2C",
+                f"No se pudo confirmar PCF8575 en estado seguro: {error}",
+            )
+
+    def _safety_worker_finished(self):
+        worker = self._safety_worker
+        self._safety_worker = None
+        if worker is not None and worker.close_after:
+            self._shutdown_complete = True
+            self.close()
+            return
+        if self._close_requested:
+            self._request_safe_shutdown(close_after=True)
