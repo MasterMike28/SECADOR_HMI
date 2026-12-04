@@ -38,6 +38,15 @@ class _WaveshareAnalogReadWorker(QThread):
         self.slave_id = slave_id
 
     def run(self):
+        if not config.ENABLE_REAL_RS485_DAQ:
+            self.completed.emit(
+                False,
+                None,
+                "Lectura física deshabilitada: habilita "
+                "ENABLE_REAL_RS485_DAQ en config.py al conectar el módulo.",
+            )
+            return
+
         instrument = None
         raw_values = None
         error = ""
@@ -182,9 +191,8 @@ class WaveshareAnalogWindow(QDialog):
         layout.addWidget(self.table)
 
         self.result_label = QLabel(
-            "El ID de ejemplo es 1, que también está asignado al EBYTE y al "
-            "VFD del tambor. Prueba un dispositivo a la vez hasta configurar "
-            "IDs únicos."
+            "ID configurado para Waveshare: 3. Verifica que el módulo tenga "
+            "un ID único antes de conectarlo junto con los VFD."
         )
         self.result_label.setWordWrap(True)
         self.result_label.setStyleSheet(f"color: {WARNING};")

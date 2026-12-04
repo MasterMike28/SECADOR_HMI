@@ -772,12 +772,9 @@ class TestModeWindow(QDialog):
                 if self._waveshare_analog_window is not None
                 else None
             ),
-            (
-                self._gpio_test_window._worker
-                if self._gpio_test_window is not None
-                else None
-            ),
         ]
+        if self._gpio_test_window is not None:
+            workers.extend(self._gpio_test_window.active_workers)
         if any(worker is not None and worker.isRunning() for worker in workers):
             if self._pulse_worker is not None:
                 self._pulse_worker.request_release()

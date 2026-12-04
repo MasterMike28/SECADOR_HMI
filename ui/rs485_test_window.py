@@ -80,11 +80,12 @@ class _VFDReadWorker(QThread):
                     instrument.clear_buffers_before_each_transaction = True
                     instrument.close_port_after_each_call = False
 
-                    for key, register in (
+                    for index, (key, register) in enumerate((
+                        ("status_raw", config.REG_GK610_STATUS),
                         ("frequency_raw", config.REG_GK610_FREQ_OUT),
                         ("current_raw", config.REG_GK610_CURRENT),
                         ("dc_bus_raw", config.REG_GK610_DC_BUS),
-                    ):
+                    )):
                         try:
                             values[key] = instrument.read_register(
                                 register,
@@ -94,7 +95,8 @@ class _VFDReadWorker(QThread):
                             )
                         except (ModbusException, serial.SerialException, OSError, ValueError) as exc:
                             errors.append(f"0x{register:04X}: {exc}")
-                        time.sleep(config.RS485_INTER_FRAME_DELAY)
+                        if index < 3:
+                            time.sleep(config.RS485_INTER_FRAME_DELAY)
             except (ModbusException, serial.SerialException, OSError, ValueError) as exc:
                 errors.append(str(exc))
             finally:
@@ -106,6 +108,7 @@ class _VFDReadWorker(QThread):
                         errors.append("No se pudo cerrar el puerto serie limpiamente.")
 
             if values:
+                status_raw = values.get("status_raw")
                 frequency = self._format_scaled(
                     values.get("frequency_raw"),
                     config.VFD_OUTPUT_FREQUENCY_SCALE_HZ,
@@ -121,7 +124,12 @@ class _VFDReadWorker(QThread):
                     1,
                     " V",
                 )
-                status = "RESPONDE" if not errors else "RESPUESTA PARCIAL"
+                if status_raw == 0x2900:
+                    status = "LU SUBTENSIÓN"
+                elif status_raw not in (0, None):
+                    status = f"ESTADO 0x{status_raw:04X}"
+                else:
+                    status = "RESPONDE" if not errors else "RESPUESTA PARCIAL"
             else:
                 frequency = current = dc_bus = "—"
                 status = "SIN RESPUESTA"
@@ -185,8 +193,8 @@ class RS485TestWindow(QDialog):
         self.settings_label = QLabel(
             f"{config.BAUDRATE} baud, {config.RS485_BYTESIZE} bits, "
             f"paridad {config.RS485_PARITY}, {config.RS485_STOPBITS} stop bit(s), "
-            f"timeout {config.RS485_TIMEOUT:.2f} s. Confirma estos parámetros "
-            "con el manual/configuración de los variadores."
+            f"timeout {config.RS485_TIMEOUT:.2f} s. Parámetros 8N2 y mapa "
+            "GK610 verificados en banco."
         )
         self.settings_label.setWordWrap(True)
         layout.addWidget(self.settings_label)
@@ -213,8 +221,8 @@ class RS485TestWindow(QDialog):
         layout.addWidget(self.table)
 
         self.result_label = QLabel(
-            "Se consultarán 0x7000 (frecuencia), 0x7004 (corriente) y "
-            "0x7002 (bus DC), en los IDs 1 y 2."
+            "Consulta individual FC03: estado 0x6300, frecuencia 0x6301, "
+            "corriente 0x6302 y bus DC 0x6306, en los IDs 1 y 2."
         )
         self.result_label.setWordWrap(True)
         self.result_label.setStyleSheet(f"color: {WARNING};")

@@ -45,6 +45,8 @@ class ProcessView(QWidget):
             "OPTICO_REV":    {"nombre": "VUELTAS", "valor": 0, "unidad": "rev", "color": "#FF00FF", "pos": (0.09, 0.72)},
             "PUERTA":        {"nombre": "PUERTA", "valor": "CERRADA", "unidad": "", "color": "#00FF00", "pos": (0.09, 0.82)},
             "M2_RPM":        {"nombre": "M2 Vel", "valor": 0.0, "unidad": "RPM", "color": "#FFFFFF", "pos": (0.90, 0.08)},
+            "M2_HZ":         {"nombre": "M2 Freq", "valor": 0.0, "unidad": "Hz", "color": "#FFFFFF", "pos": (0.90, 0.17)},
+            "M2_AMP":        {"nombre": "M2 Corr", "valor": 0.0, "unidad": "A", "color": "#FFFFFF", "pos": (0.90, 0.26)},
             "T_COND_01_OUT": {"nombre": "TT 01", "valor": 5.0, "unidad": "°C", "color": "#00FF00", "pos": (0.36, 0.57)},
             "P_COND_01_OUT": {"nombre": "PT 01", "valor": 10.5, "unidad": "bar", "color": "#00FFFF", "pos": (0.90, 0.52)},
             "T_COND_02_OUT": {"nombre": "TT 03", "valor": -20.0, "unidad": "°C", "color": "#00FF00", "pos": (0.34, 0.88)},
@@ -124,9 +126,32 @@ class ProcessView(QWidget):
         self.timer_blink = (self.timer_blink + 1) % 2 
         self.frame_giro = (self.frame_giro + 1) % 4 
 
-        if "M1_HZ" in self.sensores: self.sensores["M1_HZ"]["valor"] = round(data.get("freq_real", 0), 1)
-        if "M1_RPM" in self.sensores: self.sensores["M1_RPM"]["valor"] = round(data.get("rpm_real", 0), 0)
-        if "M1_AMP" in self.sensores: self.sensores["M1_AMP"]["valor"] = round(data.get("current", 0), 1)
+        for sensor_id, key, digits in (
+            ("M1_HZ", "freq_real", 1),
+            ("M1_RPM", "rpm_real", 0),
+            ("M1_AMP", "current", 1),
+        ):
+            value = data.get(key)
+            self.sensores[sensor_id]["valor"] = (
+                round(value, digits) if value is not None else "--"
+            )
+        if "M2_HZ" in self.sensores:
+            frequency = data.get("m2_freq_hz")
+            self.sensores["M2_HZ"]["valor"] = (
+                round(frequency, 1) if frequency is not None else "--"
+            )
+        if "M2_AMP" in self.sensores:
+            current = data.get("m2_current_a")
+            self.sensores["M2_AMP"]["valor"] = (
+                round(current, 1) if current is not None else "--"
+            )
+        if "M2_RPM" in self.sensores:
+            frequency = data.get("m2_freq_hz")
+            self.sensores["M2_RPM"]["valor"] = (
+                round((120 * frequency / 4) * 0.97, 0)
+                if frequency is not None
+                else "--"
+            )
         
         # Actualizamos los sensores físicos en la UI
         if "OPTICO_REV" in self.sensores: 
@@ -139,10 +164,13 @@ class ProcessView(QWidget):
                 SUCCESS if estado_puerta == "CERRADA" else ERROR
             )
 
-        motor_en_marcha = self.vfd_data.get('freq_real', 0) > 0.5
+        motor_en_marcha = (self.vfd_data.get("freq_real") or 0) > 0.5
+        ventilador_en_marcha = (self.vfd_data.get("m2_freq_hz") or 0) > 0.5
         self.actuadores["M1_CAMARA"]["estado"] = motor_en_marcha
-        self.actuadores["M2_VENT"]["estado"] = motor_en_marcha
-        self.actuadores["BOMBA_VAC"]["estado"] = motor_en_marcha
+        self.actuadores["M2_VENT"]["estado"] = ventilador_en_marcha
+        self.actuadores["BOMBA_VAC"]["estado"] = bool(
+            self.vfd_data.get("vacuum_pump_on", False)
+        )
 
         self.flow_active = motor_en_marcha
         if motor_en_marcha:
@@ -163,7 +191,7 @@ class ProcessView(QWidget):
         if self.background_pixmap:
             painter.drawPixmap(image_rect, self.background_pixmap)
 
-        if self.vfd_data.get("alarm", 0) != 0:
+        if self.vfd_data.get("alarm", 0) != 0 or self.vfd_data.get("m2_status") not in (0, None):
             painter.setFont(QFont("DejaVu Sans", 9, QFont.Bold))
             rect_alarma = QRect(image_rect.x() + 4, image_rect.y() + 5, image_rect.width() - 8, 25)
             if self.timer_blink == 0:
@@ -171,13 +199,21 @@ class ProcessView(QWidget):
                 painter.setPen(Qt.NoPen)
                 painter.drawRect(rect_alarma)
                 painter.setPen(QPen(Qt.white))
-                painter.drawText(rect_alarma, Qt.AlignCenter, f"ALERTA: FALLA EN VARIADOR [COD: {self.vfd_data['alarm']}]")
+                painter.drawText(
+                    rect_alarma,
+                    Qt.AlignCenter,
+                    f"VFD: {self.vfd_data.get('alarm_text', self.vfd_data.get('status_text', 'revisar estado'))}",
+                )
             else:
                 painter.setBrush(QColor(WINDOW))
                 painter.setPen(QPen(QColor("#D32F2F"), 2))
                 painter.drawRect(rect_alarma)
                 painter.setPen(QPen(QColor("#FCA5A5")))
-                painter.drawText(rect_alarma, Qt.AlignCenter, "!!! REVISAR CODIGO DE ERROR EN ELIMEX !!!")
+                painter.drawText(
+                    rect_alarma,
+                    Qt.AlignCenter,
+                    f"VFD M2: {self.vfd_data.get('m2_status_text', 'revisar estado')}",
+                )
 
         self.sensor_hitboxes.clear()
         self._draw_floating_sensors(painter)
@@ -188,7 +224,11 @@ class ProcessView(QWidget):
         metrics = painter.fontMetrics()
         for sensor_id, data in self.sensores.items():
             value = data.get("valor")
-            value_text = f"{value:.1f}" if isinstance(value, float) else str(value) if value is not None else "--"
+            value_text = (
+                f"{value:.1f}"
+                if isinstance(value, float)
+                else str(value) if value is not None else "--"
+            )
             if data["unidad"]:
                 value_text = f"{value_text} {data['unidad']}"
 

@@ -38,6 +38,15 @@ class _EbytePT100ReadWorker(QThread):
         self.slave_id = slave_id
 
     def run(self):
+        if not config.ENABLE_REAL_RS485_DAQ:
+            self.completed.emit(
+                False,
+                None,
+                "Lectura física deshabilitada: habilita "
+                "ENABLE_REAL_RS485_DAQ en config.py al conectar el módulo.",
+            )
+            return
+
         instrument = None
         raw_values = None
         error = ""
@@ -149,7 +158,8 @@ class EbytePT100Window(QDialog):
             f"FC{config.EBYTE_PT100_READ_FUNCTION_CODE}, "
             f"{config.EBYTE_PT100_CHANNEL_COUNT} registros, "
             f"{config.EBYTE_PT100_SCALE_C_PER_COUNT:g} °C/cuenta. "
-            "ID de fábrica 1; debe ser único en el bus."
+            f"ID de bus configurado: {config.EBYTE_PT100_DEFAULT_SLAVE_ID}; "
+            "configura este ID en el módulo antes de compartir el bus."
         )
         self.settings_label.setWordWrap(True)
         layout.addWidget(self.settings_label)
@@ -183,8 +193,8 @@ class EbytePT100Window(QDialog):
         layout.addWidget(self.table)
 
         self.result_label = QLabel(
-            "Conecta solo el EBYTE a este bus durante la primera prueba: "
-            "su ID de fábrica 1 coincide con el ID previsto para el VFD del tambor."
+            "El EBYTE debe estar configurado con un ID único (por defecto 4) "
+            "antes de conectarlo junto con los VFD."
         )
         self.result_label.setWordWrap(True)
         self.result_label.setStyleSheet(f"color: {WARNING};")

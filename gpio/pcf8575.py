@@ -89,6 +89,10 @@ class PCF8575RelayController:
             self._write_simulated_state()
             return self.state_mask
 
+    def apagar_por_seguridad(self):
+        self.habilitar_ss(False)
+        return self.apagar_todo()
+
     def relay_activo(self, canal_idx):
         if canal_idx not in config.RELAY_CHANNELS:
             raise ValueError(f"Canal PCF8575 no configurado: {canal_idx}")
@@ -138,6 +142,13 @@ class PCF8575HardwareController:
                 "se usa simulación sin abrir el PCF8575.",
                 config.GPIO_SS_ENABLE,
                 exc,
+            )
+            return
+
+        if not config.ENABLE_REAL_I2C_GPIO:
+            logging.info(
+                "[SIMULACIÓN I2C] ENABLE_REAL_I2C_GPIO=False; "
+                "PCF8575 deshabilitado y S/S mantenida en nivel seguro."
             )
             return
 
@@ -225,6 +236,17 @@ class PCF8575HardwareController:
             )
             return self.state_mask
 
+    def relay_activo(self, channel):
+        if channel not in config.RELAY_CHANNELS:
+            raise ValueError(f"Canal PCF8575 no configurado: {channel}")
+        with self._lock:
+            bit_is_high = bool(self.state_mask & (1 << channel))
+            return (
+                not bit_is_high
+                if config.PCF8575_RELAY_ACTIVE_LOW
+                else bit_is_high
+            )
+
     def habilitar_ss(self, habilitar: bool):
         if not isinstance(habilitar, bool):
             raise TypeError("habilitar debe ser bool.")
@@ -272,7 +294,7 @@ class PCF8575HardwareController:
         """Corta S/S primero y luego solicita el estado seguro del expansor."""
         with self._lock:
             self.habilitar_ss(False)
-            self.apagar_todo()
+            return self.apagar_todo()
 
     def close(self):
         with self._lock:
@@ -307,3 +329,6 @@ class PCF8575HardwareController:
                         first_error.__cause__ = exc
             if first_error is not None:
                 raise first_error
+
+
+PCF8575OutputController = PCF8575HardwareController

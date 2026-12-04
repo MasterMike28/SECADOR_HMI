@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Secuencia de proceso ejecutada exclusivamente contra dispositivos simulados.
-
-No se inicializa GPIO, I2C ni RS485. La máquina modela el orden y las
-interdependencias de la receta para probar la UI y el flujo de estados. No es
-un controlador de seguridad ni puede operar una liofilizadora real.
-"""
+"""Secuencia de proceso con salidas y variadores inyectables."""
 
 import logging
 import threading
@@ -14,7 +9,14 @@ from PySide6.QtCore import QThread, Signal, Slot
 
 import config
 from gpio.pcf8575 import PCF8575RelayController
+from gpio.sensor_inductivo import SensorPuertaInductivo
+from gpio.sensor_optico import CameraOpticalSensor
 from modbus.rs485 import GtakeRS485Master
+
+try:
+    from gpiozero.exc import GPIOZeroError
+except ImportError:
+    GPIOZeroError = RuntimeError
 
 
 class _SimulatedInput:
@@ -47,7 +49,7 @@ class _SimulatedOpticalSensor(_SimulatedInput):
 
 
 class LiofilizadoraWorker(QThread):
-    """Ejecuta la receta configurada en memoria, sin accionar hardware."""
+    """Ejecuta la receta en un QThread y aplica los enclavamientos de proceso."""
 
     estado_cambiado = Signal(str)
     progreso_etapa = Signal(str, int, int)
@@ -94,10 +96,10 @@ class LiofilizadoraWorker(QThread):
         config.EstadoLiofilizadora.POSICIONAMIENTO_TAMBOR,
     )
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, outputs=None, vfd=None):
         super().__init__(parent)
-        self.outputs = PCF8575RelayController()
-        self.vfd = GtakeRS485Master()
+        self.outputs = outputs or PCF8575RelayController()
+        self.vfd = vfd or GtakeRS485Master()
         self.sensor_puerta = _SimulatedDoorSensor(True)
         self.sensor_optico = _SimulatedOpticalSensor()
 
@@ -113,6 +115,10 @@ class LiofilizadoraWorker(QThread):
         self._last_compressor_off_at = None
         self._heater_on = False
 
+    @property
+    def simulation_only(self):
+        return self.outputs.simulation_only or self.vfd.simulation_only
+
     @Slot(bool, float)
     def recibir_respuesta_usuario(self, exito, valor):
         with self._confirmation_lock:
@@ -127,8 +133,9 @@ class LiofilizadoraWorker(QThread):
         self._stop_requested = False
         self._set_state(config.EstadoLiofilizadora.PRE_CHECK)
         try:
-            if not self._precheck_simulado():
-                raise RuntimeError("Falló el autodiagnóstico simulado.")
+            self._initialize_process_inputs()
+            if not self._precheck():
+                raise RuntimeError("Falló el autodiagnóstico.")
 
             for state in self._PROCESS_STATES:
                 if self._stop_requested:
@@ -136,8 +143,8 @@ class LiofilizadoraWorker(QThread):
                 if not self._confirm_stage(state):
                     return
                 self._set_state(state)
-                self._apply_simulated_phase(state)
-                if not self._run_simulated_duration(state):
+                self._apply_phase(state)
+                if not self._run_phase_duration(state):
                     return
 
                 if state == config.EstadoLiofilizadora.EVACUACION_VACIO:
@@ -146,10 +153,12 @@ class LiofilizadoraWorker(QThread):
                 elif state == config.EstadoLiofilizadora.INERTIZACION_N2:
                     self.outputs.set_relay(config.RELAY_N2_VALVE, False)
                 elif state == config.EstadoLiofilizadora.SECADO_PRIMARIO:
-                    if config.MODO_DEMO_RAPIDO and not self._simulate_defrost_cycle():
+                    if config.MODO_DEMO_RAPIDO and not self._run_defrost_cycle():
                         return
                 elif state == config.EstadoLiofilizadora.SECADO_SECUNDARIO:
                     self._set_heater(False)
+                    if not self._wait_seconds(config.POST_HEATER_COOLDOWN_S):
+                        return
                 elif state == config.EstadoLiofilizadora.ENFRIAMIENTO_FINAL:
                     self._set_heater(False)
                     self._set_compressor(False)
@@ -157,31 +166,103 @@ class LiofilizadoraWorker(QThread):
 
             if not self._stop_requested:
                 self._set_state(config.EstadoLiofilizadora.COMPLETADO)
-                self.estado_cambiado.emit("PROCESO FINALIZADO (SIMULACIÓN)")
+                self.estado_cambiado.emit(
+                    "PROCESO FINALIZADO"
+                    if not self.simulation_only
+                    else "PROCESO FINALIZADO (SIMULACIÓN)"
+                )
         except Exception as exc:
-            logging.exception("Fallo en la secuencia simulada.")
-            self.alerta_emitida.emit(f"Falla de simulación: {exc}")
+            logging.exception("Fallo en la secuencia de proceso.")
+            self.alerta_emitida.emit(f"Falla de proceso: {exc}")
             self._set_state(config.EstadoLiofilizadora.FALLA_EMERGENCIA)
         finally:
-            self._safe_shutdown_simulated()
+            if self._stop_requested:
+                self._set_state(config.EstadoLiofilizadora.FALLA_EMERGENCIA)
+            self._safe_shutdown()
+            self._close_process_inputs()
             self.ejecutando = False
 
-    def _precheck_simulado(self):
+    def _initialize_process_inputs(self):
+        if not config.ENABLE_REAL_I2C_GPIO:
+            return
+        self.sensor_puerta = SensorPuertaInductivo(
+            pin=config.GPIO_DOOR_SW,
+            bounce_time=config.BOUNCE_DOOR_SW,
+        )
+        self.sensor_optico = CameraOpticalSensor(
+            pin=config.GPIO_OPTICO,
+            bounce_time=config.BOUNCE_OPTICO,
+        )
+
+    def _close_process_inputs(self):
+        if not config.ENABLE_REAL_I2C_GPIO:
+            return
+        for sensor in (self.sensor_puerta, self.sensor_optico):
+            device = getattr(sensor, "sensor", None)
+            if device is not None:
+                try:
+                    device.close()
+                    sensor.sensor = None
+                except (GPIOZeroError, OSError, RuntimeError, ValueError) as exc:
+                    logging.error("No se pudo liberar un sensor GPIO: %s", exc)
+
+    def _precheck(self):
         state = config.EstadoLiofilizadora.PRE_CHECK
         self.progreso_etapa.emit(state.name, 0, 1)
 
-        checks = (
-            ("PCF8575 simulado", self.outputs.state_mask == config.PCF8575_SAFE_STATE),
-            ("puerta simulada cerrada", self.sensor_puerta.esta_cerrada()),
-            ("E-Stop simulado libre", True),
-            ("VFD tambor simulado", self.vfd.simulation_only),
-            ("VFD ventilador simulado", self.vfd.simulation_only),
+        self.outputs.apagar_por_seguridad()
+        checks = [
+            ("puerta cerrada", self.sensor_puerta.esta_cerrada()),
+            ("PCF8575 en estado seguro", self.outputs.state_mask == config.PCF8575_SAFE_STATE),
+        ]
+        physical_mode = (
+            config.ENABLE_REAL_RS485_VFD or config.ENABLE_REAL_I2C_GPIO
         )
+        if physical_mode:
+            checks.extend([
+                ("PCF8575 físico disponible", not self.outputs.simulation_only),
+                ("RS485 físico conectado", not self.vfd.simulation_only),
+                (
+                    "sensor real de puerta disponible",
+                    getattr(self.sensor_puerta, "sensor", None) is not None,
+                ),
+                (
+                    "sensor óptico real disponible",
+                    getattr(self.sensor_optico, "sensor", None) is not None,
+                ),
+            ])
+            if not self.vfd.simulation_only:
+                for slave_id, name in (
+                    (config.SLAVE_ID_TAMBOR, "VFD tambor"),
+                    (config.SLAVE_ID_VENTILADOR, "VFD ventilador"),
+                ):
+                    result = self.vfd.verificar_configuracion_vfd(slave_id)
+                    checks.append((f"{name} en modo remoto", result["valid"]))
+                    if result.get("error"):
+                        self.alerta_emitida.emit(
+                            f"{name}: {result['error']}"
+                        )
+        else:
+            checks.extend([
+                ("VFD tambor simulado", self.vfd.simulation_only),
+                ("VFD ventilador simulado", self.vfd.simulation_only),
+            ])
         failed = [name for name, result in checks if not result]
         if failed:
             self.alerta_emitida.emit(
-                "Autodiagnóstico simulado falló: " + ", ".join(failed)
+                "Autodiagnóstico falló: " + ", ".join(failed)
             )
+            return False
+
+        for slave_id in (
+            config.SLAVE_ID_TAMBOR,
+            config.SLAVE_ID_VENTILADOR,
+        ):
+            self.vfd.fijar_frecuencia(slave_id, 0.0)
+            self.vfd.enviar_comando(slave_id, config.CMD_STOP)
+
+        if not self.outputs.simulation_only and not self.outputs.habilitar_ss(True):
+            self.alerta_emitida.emit("No fue posible habilitar la línea S/S.")
             return False
 
         self.progreso_etapa.emit(state.name, 1, 1)
@@ -201,6 +282,12 @@ class LiofilizadoraWorker(QThread):
         )
 
         while self.ejecutando and not self._stop_requested:
+            if not self._door_interlock_ok():
+                self.alerta_emitida.emit(
+                    "Puerta abierta durante el proceso; se detienen las salidas."
+                )
+                self._stop_requested = True
+                return False
             with self._confirmation_lock:
                 confirmed = self.confirmado
                 accepted = self._confirmed_value
@@ -225,7 +312,7 @@ class LiofilizadoraWorker(QThread):
         fast_values = config.RECETA_DEMO_RAPIDO.get(state, {})
         return int(fast_values.get("duracion_s", fast_values.get("timeout_s", 5)))
 
-    def _run_simulated_duration(self, state):
+    def _run_phase_duration(self, state):
         duration_s = self._phase_duration(state)
         if duration_s <= 0:
             self.progreso_etapa.emit(state.name, 1, 1)
@@ -235,6 +322,9 @@ class LiofilizadoraWorker(QThread):
         duration_ms = duration_s * 1000
         last_progress = -1
         while self.ejecutando and not self._stop_requested:
+            if not self._door_interlock_ok():
+                self._set_heater(False)
+                raise RuntimeError("Interlock: puerta abierta durante el proceso.")
             elapsed_ms = min(int((time.time() - started_at) * 1000), duration_ms)
             progress = min(100, elapsed_ms * 100 // duration_ms)
             if progress != last_progress:
@@ -244,7 +334,7 @@ class LiofilizadoraWorker(QThread):
             if self._heater_on and not self._heater_interlock_ok():
                 self._set_heater(False)
                 raise RuntimeError(
-                    "Calentador simulado desconectado por baja frecuencia de ventilador."
+                    "Calentador desconectado por baja frecuencia de ventilador."
                 )
             if elapsed_ms >= duration_ms:
                 self.progreso_etapa.emit(state.name, 100, 100)
@@ -252,7 +342,7 @@ class LiofilizadoraWorker(QThread):
             self.msleep(100)
         return False
 
-    def _apply_simulated_phase(self, state):
+    def _apply_phase(self, state):
         recipe = config.RECETA_DEFAULT[state]
         self._set_fan_frequency(recipe.get("frecuencia_m2_hz", 0.0))
         self._set_drum_frequency(recipe.get("frecuencia_m1_hz", 0.0))
@@ -262,7 +352,7 @@ class LiofilizadoraWorker(QThread):
             self.outputs.set_relay(config.RELAY_VACUUM_PUMP, True)
         elif state == config.EstadoLiofilizadora.EVACUACION_VACIO:
             if not self.outputs.relay_activo(config.RELAY_VACUUM_PUMP):
-                raise RuntimeError("Bomba simulada apagada al iniciar evacuación.")
+                raise RuntimeError("Bomba apagada al iniciar evacuación.")
             self.outputs.set_relay(config.RELAY_N2_VALVE, False)
             self.outputs.set_relay(config.RELAY_VACUUM_VALVE, True)
         elif state == config.EstadoLiofilizadora.INERTIZACION_N2:
@@ -282,12 +372,50 @@ class LiofilizadoraWorker(QThread):
             self._set_compressor(False)
             self._set_fan_frequency(recipe["frecuencia_m2_hz"])
         elif state == config.EstadoLiofilizadora.POSICIONAMIENTO_TAMBOR:
-            self.sensor_optico.reiniciar()
-            self._set_drum_frequency(recipe["frecuencia_busqueda_m1_hz"])
-            self.sensor_puerta._value = True
-            self._set_drum_frequency(recipe["frecuencia_aproximacion_m1_hz"])
+            self._position_drum(recipe)
+
+    def _position_drum(self, recipe):
+        self.sensor_optico.reiniciar()
+        search_hz = recipe["frecuencia_busqueda_m1_hz"]
+        approach_hz = recipe["frecuencia_aproximacion_m1_hz"]
+        if self.simulation_only:
+            self._set_drum_frequency(search_hz)
+            self._set_drum_frequency(approach_hz)
             self.sensor_optico.simular_marca()
             self._stop_drum()
+            return
+
+        timeout_s = recipe.get("timeout_s", config.DRUM_POSITION_TIMEOUT_S)
+        deadline = time.time() + timeout_s
+        try:
+            self._set_drum_frequency(search_hz)
+            next_pulse = self.sensor_optico.obtener_vueltas() + 1
+            if not self._wait_for_optical_pulse(next_pulse, deadline):
+                raise RuntimeError("Timeout buscando la marca óptica del tambor.")
+
+            self._set_drum_frequency(approach_hz)
+            next_pulse = self.sensor_optico.obtener_vueltas() + 1
+            if not self._wait_for_optical_pulse(next_pulse, deadline):
+                raise RuntimeError("Timeout en el posicionamiento fino del tambor.")
+        finally:
+            self._stop_drum()
+
+    def _wait_for_optical_pulse(self, pulse_count, deadline):
+        while self.ejecutando and not self._stop_requested:
+            if not self._door_interlock_ok():
+                raise RuntimeError("Puerta abierta durante posicionamiento del tambor.")
+            if self.sensor_optico.obtener_vueltas() >= pulse_count:
+                return True
+            remaining_ms = int((deadline - time.time()) * 1000)
+            if remaining_ms <= 0:
+                return False
+            self.msleep(min(25, remaining_ms))
+        return False
+
+    def _door_interlock_ok(self):
+        if not config.ENABLE_REAL_I2C_GPIO:
+            return True
+        return self.sensor_puerta.esta_cerrada()
 
     def _set_drum_frequency(self, frequency_hz):
         self.vfd.fijar_frecuencia(config.SLAVE_ID_TAMBOR, frequency_hz)
@@ -310,10 +438,12 @@ class LiofilizadoraWorker(QThread):
         self.vfd.enviar_comando(config.SLAVE_ID_VENTILADOR, config.CMD_STOP)
 
     def _heater_interlock_ok(self):
-        fan_telemetry = self.vfd.leer_telemetria(config.SLAVE_ID_VENTILADOR)
+        fan_frequency = self.vfd.leer_frecuencia_salida(
+            config.SLAVE_ID_VENTILADOR
+        )
         return (
-            fan_telemetry["freq_hz"]
-            >= config.HEATER_MIN_FAN_FREQUENCY_HZ
+            fan_frequency is not None
+            and fan_frequency >= config.HEATER_MIN_FAN_FREQUENCY_HZ
         )
 
     def _set_heater(self, enabled):
@@ -329,7 +459,7 @@ class LiofilizadoraWorker(QThread):
             elapsed = now - self._last_compressor_off_at
             if elapsed < config.COMPRESSOR_MIN_OFF_TIME_S:
                 raise RuntimeError(
-                    "Interlock anti-ciclo corto del compresor simulado."
+                    "Interlock anti-ciclo corto del compresor."
                 )
         self.outputs.set_relay(config.RELAY_HEAT_PUMP_COMPRESSOR, enabled)
         self._compressor_on = enabled
@@ -347,7 +477,7 @@ class LiofilizadoraWorker(QThread):
         self.outputs.set_relay(config.RELAY_VACUUM_PUMP, False)
         return not self._stop_requested
 
-    def _simulate_defrost_cycle(self):
+    def _run_defrost_cycle(self):
         self.subestado_actual = config.SubEstadoLiofilizadora.DEFROST_ALTERNADO
         self.estado_cambiado.emit(self.subestado_actual.value)
         recipe = config.RECETA_DEFAULT[self.subestado_actual]
@@ -357,10 +487,10 @@ class LiofilizadoraWorker(QThread):
 
         self.outputs.set_relay(config.RELAY_COOLER_1_DEFROST, False)
         self.outputs.set_relay(config.RELAY_COOLER_2_DEFROST, True)
-        if not self._wait_simulated_seconds(active_s):
+        if not self._wait_seconds(active_s):
             return False
         self.outputs.set_relay(config.RELAY_CONDENSATE_DRAIN, True)
-        if not self._wait_simulated_seconds(drain_s):
+        if not self._wait_seconds(drain_s):
             return False
         self.outputs.set_relay(config.RELAY_CONDENSATE_DRAIN, False)
         self.outputs.set_relay(config.RELAY_COOLER_2_DEFROST, False)
@@ -368,7 +498,7 @@ class LiofilizadoraWorker(QThread):
         self.subestado_actual = None
         return True
 
-    def _wait_simulated_seconds(self, seconds):
+    def _wait_seconds(self, seconds):
         deadline = time.time() + seconds
         while self.ejecutando and not self._stop_requested:
             remaining_ms = int((deadline - time.time()) * 1000)
@@ -377,22 +507,60 @@ class LiofilizadoraWorker(QThread):
             self.msleep(min(100, remaining_ms))
         return False
 
-    def _safe_shutdown_simulated(self):
-        if self.outputs.relay_activo(config.RELAY_VACUUM_VALVE):
+    def _safe_shutdown(self):
+        errors = []
+        if (
+            self._stop_requested
+            or self.estado_actual == config.EstadoLiofilizadora.FALLA_EMERGENCIA
+        ):
+            try:
+                self.outputs.habilitar_ss(False)
+            except (OSError, RuntimeError, ValueError) as exc:
+                errors.append(f"corte de S/S: {exc}")
+
+        try:
             self.outputs.set_relay(config.RELAY_VACUUM_VALVE, False)
-            delay_ms = round(config.ANTI_SUCKBACK_DELAY_S * 1000)
-            self.msleep(delay_ms)
-        self.outputs.set_relay(config.RELAY_VACUUM_PUMP, False)
-        self.outputs.set_relay(config.RELAY_N2_VALVE, False)
-        self._set_heater(False)
-        self._set_compressor(False)
-        self.outputs.apagar_todo()
-        self.vfd.comando_parada_todos()
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"válvula de vacío: {exc}")
+        delay_ms = round(config.ANTI_SUCKBACK_DELAY_S * 1000)
+        while delay_ms > 0:
+            step_ms = min(delay_ms, 50)
+            self.msleep(step_ms)
+            delay_ms -= step_ms
+
+        for channel, label in (
+            (config.RELAY_VACUUM_PUMP, "bomba de vacío"),
+            (config.RELAY_N2_VALVE, "válvula N2"),
+            (config.RELAY_INERT_GAS_HEATER, "calentador"),
+            (config.RELAY_HEAT_PUMP_COMPRESSOR, "compresor"),
+        ):
+            try:
+                self.outputs.set_relay(channel, False)
+            except (OSError, RuntimeError, ValueError) as exc:
+                errors.append(f"{label}: {exc}")
+        self._heater_on = False
+        self._compressor_on = False
+
+        try:
+            self.vfd.comando_parada_todos()
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"parada de variadores: {exc}")
+        try:
+            if hasattr(self.outputs, "apagar_por_seguridad"):
+                self.outputs.apagar_por_seguridad()
+            else:
+                self.outputs.habilitar_ss(False)
+                self.outputs.apagar_todo()
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"estado seguro de salidas: {exc}")
+        if errors:
+            message = "Fallo durante el apagado seguro: " + "; ".join(errors)
+            logging.error(message)
+            self.alerta_emitida.emit(message)
 
     def detener(self):
         self._stop_requested = True
         self.ejecutando = False
-        self.alerta_emitida.emit("Parada solicitada en simulación.")
+        self.alerta_emitida.emit("Parada solicitada.")
         if not self.isRunning():
-            self._safe_shutdown_simulated()
             self._set_state(config.EstadoLiofilizadora.FALLA_EMERGENCIA)
