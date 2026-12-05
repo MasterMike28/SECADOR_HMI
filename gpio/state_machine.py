@@ -2,6 +2,7 @@
 """Secuencia de proceso con salidas y variadores inyectables."""
 
 import logging
+import math
 import threading
 import time
 
@@ -17,6 +18,60 @@ try:
     from gpiozero.exc import GPIOZeroError
 except ImportError:
     GPIOZeroError = RuntimeError
+
+
+class ProcessMeasurementStore:
+    """Comparte la última muestra física y su antigüedad entre hilos."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._measurements = {}
+
+    def update(self, measurements, sampled_at=None):
+        if not isinstance(measurements, dict):
+            raise TypeError("Las mediciones deben entregarse como diccionario.")
+        timestamp = time.monotonic() if sampled_at is None else sampled_at
+        with self._lock:
+            for name, value in measurements.items():
+                if value is not None and (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                ):
+                    value = None
+                self._measurements[name] = (value, timestamp)
+
+    def missing(self, names, max_age_s):
+        now = time.monotonic()
+        with self._lock:
+            return tuple(
+                name
+                for name in names
+                if name not in self._measurements
+                or self._measurements[name][0] is None
+                or now - self._measurements[name][1] > max_age_s
+            )
+
+    def snapshot(self, names, max_age_s):
+        now = time.monotonic()
+        values = {}
+        quality = {}
+        with self._lock:
+            for name in names:
+                record = self._measurements.get(name)
+                if record is None:
+                    values[name] = None
+                    quality[name] = "no_integrado"
+                elif record[0] is None:
+                    values[name] = None
+                    quality[name] = "invalido"
+                elif now - record[1] > max_age_s:
+                    values[name] = None
+                    quality[name] = "vencido"
+                else:
+                    values[name] = record[0]
+                    quality[name] = "valido"
+        return values, quality
 
 
 class _SimulatedInput:
@@ -96,10 +151,23 @@ class LiofilizadoraWorker(QThread):
         config.EstadoLiofilizadora.POSICIONAMIENTO_TAMBOR,
     )
 
-    def __init__(self, parent=None, outputs=None, vfd=None):
+    def __init__(
+        self,
+        parent=None,
+        outputs=None,
+        vfd=None,
+        operation_mode=config.MODO_OPERACION_PRUEBAS,
+        measurement_store=None,
+    ):
         super().__init__(parent)
         self.outputs = outputs or PCF8575RelayController()
         self.vfd = vfd or GtakeRS485Master()
+        self.operation_mode = operation_mode
+        self.measurement_store = (
+            measurement_store
+            if measurement_store is not None
+            else ProcessMeasurementStore()
+        )
         self.sensor_puerta = _SimulatedDoorSensor(True)
         self.sensor_optico = _SimulatedOpticalSensor()
 
@@ -131,8 +199,23 @@ class LiofilizadoraWorker(QThread):
     def run(self):
         self.ejecutando = True
         self._stop_requested = False
+        if self.operation_mode == config.MODO_OPERACION_PRUEBAS:
+            self.alerta_emitida.emit(
+                "Ciclo bloqueado: PRUEBAS / SIMULACIÓN no acciona "
+                "automáticamente las salidas."
+            )
+            self._set_state(config.EstadoLiofilizadora.IDLE)
+            self.ejecutando = False
+            return
         self._set_state(config.EstadoLiofilizadora.PRE_CHECK)
         try:
+            if self.operation_mode not in (
+                config.MODO_OPERACION_PRUEBAS,
+                config.MODO_OPERACION_REAL,
+            ):
+                raise RuntimeError(
+                    f"Modo de operación no reconocido: {self.operation_mode!r}"
+                )
             self._initialize_process_inputs()
             if not self._precheck():
                 raise RuntimeError("Falló el autodiagnóstico.")
@@ -142,6 +225,7 @@ class LiofilizadoraWorker(QThread):
                     return
                 if not self._confirm_stage(state):
                     return
+                self._ensure_phase_measurements(state)
                 self._set_state(state)
                 self._apply_phase(state)
                 if not self._run_phase_duration(state):
@@ -215,13 +299,16 @@ class LiofilizadoraWorker(QThread):
             ("puerta cerrada", self.sensor_puerta.esta_cerrada()),
             ("PCF8575 en estado seguro", self.outputs.state_mask == config.PCF8575_SAFE_STATE),
         ]
-        physical_mode = (
-            config.ENABLE_REAL_RS485_VFD or config.ENABLE_REAL_I2C_GPIO
-        )
+        physical_mode = self.operation_mode == config.MODO_OPERACION_REAL
         if physical_mode:
             checks.extend([
                 ("PCF8575 físico disponible", not self.outputs.simulation_only),
                 ("RS485 físico conectado", not self.vfd.simulation_only),
+                ("DAQ RS485 habilitado", config.ENABLE_REAL_RS485_DAQ),
+                (
+                    "secuencia de proceso real habilitada",
+                    config.ENABLE_REAL_PROCESS_SEQUENCE,
+                ),
                 (
                     "sensor real de puerta disponible",
                     getattr(self.sensor_puerta, "sensor", None) is not None,
@@ -242,6 +329,24 @@ class LiofilizadoraWorker(QThread):
                         self.alerta_emitida.emit(
                             f"{name}: {result['error']}"
                         )
+            first_process_state = self._PROCESS_STATES[0]
+            required_inputs = config.PROCESS_CRITICAL_INPUTS_BY_PHASE.get(
+                first_process_state,
+                (),
+            )
+            missing_inputs = self.measurement_store.missing(
+                required_inputs,
+                config.PROCESS_MEASUREMENT_MAX_AGE_S,
+            )
+            checks.extend(
+                (f"variable real {name}", name not in missing_inputs)
+                for name in sorted(required_inputs)
+            )
+            if missing_inputs:
+                self.alerta_emitida.emit(
+                    "Variables críticas ausentes, inválidas o vencidas: "
+                    + ", ".join(sorted(missing_inputs))
+                )
         else:
             checks.extend([
                 ("VFD tambor simulado", self.vfd.simulation_only),
@@ -267,6 +372,20 @@ class LiofilizadoraWorker(QThread):
 
         self.progreso_etapa.emit(state.name, 1, 1)
         return True
+
+    def _ensure_phase_measurements(self, state):
+        if self.operation_mode != config.MODO_OPERACION_REAL:
+            return
+        required_inputs = config.PROCESS_CRITICAL_INPUTS_BY_PHASE.get(state, ())
+        missing_inputs = self.measurement_store.missing(
+            required_inputs,
+            config.PROCESS_MEASUREMENT_MAX_AGE_S,
+        )
+        if missing_inputs:
+            raise RuntimeError(
+                f"Etapa {state.name}: variables críticas ausentes, inválidas "
+                f"o vencidas: {', '.join(missing_inputs)}"
+            )
 
     def _confirm_stage(self, state):
         field, label, unit = self._CONFIRMATION_FIELDS[state]
@@ -307,25 +426,42 @@ class LiofilizadoraWorker(QThread):
         self.estado_cambiado.emit(state.name)
 
     def _phase_duration(self, state):
-        if not config.MODO_DEMO_RAPIDO:
-            return 0
-        fast_values = config.RECETA_DEMO_RAPIDO.get(state, {})
-        return int(fast_values.get("duracion_s", fast_values.get("timeout_s", 5)))
+        if (
+            config.MODO_DEMO_RAPIDO
+            and self.operation_mode != config.MODO_OPERACION_REAL
+        ):
+            fast_values = config.RECETA_DEMO_RAPIDO.get(state, {})
+            return int(
+                fast_values.get("duracion_s", fast_values.get("timeout_s", 5))
+            )
+        if self.operation_mode == config.MODO_OPERACION_REAL:
+            recipe = config.RECETA_DEFAULT[state]
+            duration = recipe.get(
+                "duracion_s",
+                recipe.get("mantenimiento_s", recipe.get("timeout_s", 0)),
+            )
+            return int(duration or 0)
+        return 0
 
     def _run_phase_duration(self, state):
         duration_s = self._phase_duration(state)
         if duration_s <= 0:
+            self._ensure_phase_measurements(state)
             self.progreso_etapa.emit(state.name, 1, 1)
             return not self._stop_requested
 
-        started_at = time.time()
+        started_at = time.monotonic()
         duration_ms = duration_s * 1000
         last_progress = -1
         while self.ejecutando and not self._stop_requested:
+            self._ensure_phase_measurements(state)
             if not self._door_interlock_ok():
                 self._set_heater(False)
                 raise RuntimeError("Interlock: puerta abierta durante el proceso.")
-            elapsed_ms = min(int((time.time() - started_at) * 1000), duration_ms)
+            elapsed_ms = min(
+                int((time.monotonic() - started_at) * 1000),
+                duration_ms,
+            )
             progress = min(100, elapsed_ms * 100 // duration_ms)
             if progress != last_progress:
                 self.progreso_etapa.emit(state.name, progress, 100)

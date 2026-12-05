@@ -33,8 +33,21 @@ from ui.event_windows import AlarmWindow, HistoryWindow
 from ui.test_mode_window import TestModeWindow
 from ui.variables_window import VariablesWindow
 from gpio.pcf8575 import PCF8575HardwareController
-from gpio.state_machine import LiofilizadoraWorker
+from gpio.state_machine import LiofilizadoraWorker, ProcessMeasurementStore
 from modbus.rs485 import GtakeRS485Master
+from modbus.mqtt_bridge import MqttBridge
+
+
+class _MqttStopWorker(QThread):
+    def __init__(self, bridge, parent=None):
+        super().__init__(parent)
+        self.bridge = bridge
+
+    def run(self):
+        try:
+            self.bridge.stop()
+        except (OSError, RuntimeError, ValueError):
+            logging.exception("No se pudo detener el cliente MQTT limpiamente.")
 
 
 class _PrepareRelayTestWorker(QThread):
@@ -46,12 +59,8 @@ class _PrepareRelayTestWorker(QThread):
 
     def run(self):
         try:
+            self.outputs.habilitar_ss(False)
             self.outputs.apagar_todo()
-            if not self.outputs.simulation_only:
-                if not self.outputs.habilitar_ss(True):
-                    raise RuntimeError(
-                        "S/S no se habilitó: el PCF8575 no está en estado seguro."
-                    )
         except (OSError, RuntimeError, ValueError) as exc:
             try:
                 self.outputs.habilitar_ss(False)
@@ -395,7 +404,9 @@ class MainWindow(QMainWindow):
         self._connection_worker = None
         self._telemetry_worker = None
         self._vfd_operation_worker = None
+        self._mqtt_stop_worker = None
         self._operation_dialog = None
+        self._mqtt_status = "Iniciando"
         self.vfd_telemetry = {
             config.SLAVE_ID_TAMBOR: {
                 "online": False, "status": None, "freq_hz": None,
@@ -408,6 +419,8 @@ class MainWindow(QMainWindow):
         }
         self._close_requested = False
         self._shutdown_complete = False
+        self.operation_mode = config.MODO_OPERACION_PRUEBAS
+        self.process_measurements = ProcessMeasurementStore()
 
         app = QApplication.instance()
         if app is not None:
@@ -417,9 +430,18 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(DIALOG_STYLESHEET)
 
         self.vfd = GtakeRS485Master()
+        self.mqtt_bridge = MqttBridge(self)
+        self.mqtt_bridge.connection_changed.connect(
+            self._mqtt_connection_changed
+        )
+        self.mqtt_bridge.publication_failed.connect(
+            self._mqtt_publication_failed
+        )
         self.worker = LiofilizadoraWorker(
             outputs=self.hardware_outputs,
             vfd=self.vfd,
+            operation_mode=self.operation_mode,
+            measurement_store=self.process_measurements,
         )
         self.worker.solicitar_confirmacion.connect(self.mostrar_popup_etapa)
         self.worker.estado_cambiado.connect(self.registrar_estado_proceso)
@@ -445,6 +467,10 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.monitor_loop)
         self.timer.start(config.REFRESH_TIME)
+        self.mqtt_timer = QTimer(self)
+        self.mqtt_timer.timeout.connect(self._publish_mqtt_telemetry)
+        self.mqtt_timer.start(config.MQTT_PUBLISH_INTERVAL_MS)
+        self.mqtt_bridge.start()
 
     def create_ui(self):
         central = QWidget()
@@ -491,7 +517,24 @@ class MainWindow(QMainWindow):
         )
         self.estado.setToolTip("Variador no conectado. Configure el puerto RS485.")
 
+        self.selector_modo = QComboBox()
+        self.selector_modo.addItem(
+            "PRUEBAS / SIMULACIÓN",
+            config.MODO_OPERACION_PRUEBAS,
+        )
+        self.selector_modo.addItem("REAL", config.MODO_OPERACION_REAL)
+        self.selector_modo.setMinimumWidth(142)
+        self.selector_modo.setMinimumHeight(34)
+        self.selector_modo.setToolTip(
+            "REAL solo habilita el ciclo cuando el hardware, las mediciones "
+            "críticas y los criterios de fase estén validados."
+        )
+        self.selector_modo.currentIndexChanged.connect(
+            self._operation_mode_changed
+        )
+
         header_layout.addWidget(titulo, 0)
+        header_layout.addWidget(self.selector_modo, 0)
         header_layout.addWidget(self.lbl_estado_proceso, 1)
         header_layout.addWidget(self.estado, 0)
         layout.addWidget(header)
@@ -662,6 +705,46 @@ class MainWindow(QMainWindow):
         )
         self.estado.setToolTip(f"Revise la conexión RS485 y el variador. {detalle or ''}".strip())
 
+    def _operation_mode_changed(self, index):
+        selected_mode = self.selector_modo.itemData(index)
+        if selected_mode == self.operation_mode:
+            return
+        if self.worker.isRunning():
+            QMessageBox.warning(
+                self,
+                "Proceso en ejecución",
+                "No se puede cambiar el modo mientras el worker está activo.",
+            )
+            self._restore_mode_selection()
+            return
+        if selected_mode == config.MODO_OPERACION_REAL:
+            confirmation = QMessageBox.warning(
+                self,
+                "Seleccionar modo REAL",
+                "El ciclo REAL permanece bloqueado hasta validar las señales "
+                "DAQ y los criterios de término de cada fase. ¿Deseas seleccionar "
+                "REAL para ejecutar el precheck cuando esos requisitos estén listos?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if confirmation != QMessageBox.Yes:
+                self._restore_mode_selection()
+                return
+
+        self.operation_mode = selected_mode
+        self.worker.operation_mode = selected_mode
+        self._record_history("Modo", f"Modo de operación: {selected_mode}")
+        if selected_mode == config.MODO_OPERACION_REAL:
+            self.lbl_estado_proceso.setText("●  REAL — PRECHECK REQUERIDO")
+        else:
+            self.lbl_estado_proceso.setText("●  PRUEBAS / SIMULACIÓN")
+
+    def _restore_mode_selection(self):
+        index = self.selector_modo.findData(self.operation_mode)
+        self.selector_modo.blockSignals(True)
+        self.selector_modo.setCurrentIndex(index)
+        self.selector_modo.blockSignals(False)
+
     def abrir_control_motor(self):
         if self.worker.isRunning():
             QMessageBox.warning(
@@ -773,6 +856,123 @@ class MainWindow(QMainWindow):
             "puerta_cerrada": puerta,
         }
         self.process.update_telemetry(datos_frescos)
+
+    def _mqtt_connection_changed(self, connected, message):
+        self._mqtt_status = message
+        if connected:
+            logging.info("MQTT: %s", message)
+        else:
+            logging.warning("MQTT: %s", message)
+
+    def _mqtt_publication_failed(self, message):
+        logging.warning("MQTT: %s", message)
+
+    def _mqtt_telemetry_snapshot(self):
+        process_names = (
+            "temp_prod",
+            "temp_gas",
+            "temp_enf1",
+            "temp_enf2",
+            "presion_mbar",
+            "oxigeno_pct",
+            "humedad_hr",
+        )
+        process_values, quality = self.process_measurements.snapshot(
+            process_names,
+            config.PROCESS_MEASUREMENT_MAX_AGE_S,
+        )
+
+        def physical_vfd_value(slave_id, field):
+            telemetry = self.vfd_telemetry[slave_id]
+            if telemetry.get("simulado"):
+                quality[field] = "simulado"
+                return None
+            if not telemetry.get("online"):
+                quality[field] = "sin_comunicacion"
+                return None
+            value = telemetry.get(
+                {
+                    "freq_m1_hz": "freq_hz",
+                    "freq_m2_hz": "freq_hz",
+                }.get(field, field)
+            )
+            if value is None:
+                quality[field] = "dato_ausente"
+                return None
+            quality[field] = "valido"
+            return value
+
+        freq_m1 = physical_vfd_value(
+            config.SLAVE_ID_TAMBOR,
+            "freq_m1_hz",
+        )
+        freq_m2 = physical_vfd_value(
+            config.SLAVE_ID_VENTILADOR,
+            "freq_m2_hz",
+        )
+
+        if self.hardware_outputs.simulation_only:
+            relay_mask = None
+            quality["reles_mask"] = "simulado"
+        else:
+            relay_mask = self.hardware_outputs.state_mask
+            quality["reles_mask"] = "valido"
+
+        outstanding_alarms = [
+            record
+            for record in self._alarm_records
+            if record["severity"] == "ALTA" and not record["acknowledged"]
+        ]
+        if outstanding_alarms:
+            alarm = outstanding_alarms[-1]["message"]
+        elif not all(
+            self.vfd_telemetry[slave_id].get("online")
+            and not self.vfd_telemetry[slave_id].get("simulado")
+            for slave_id in (
+                config.SLAVE_ID_TAMBOR,
+                config.SLAVE_ID_VENTILADOR,
+            )
+        ):
+            alarm = "SIN_VALIDAR: telemetría física incompleta"
+        else:
+            vfd_faults = [
+                f"M{index}: {self._vfd_status_text(telemetry)}"
+                for index, telemetry in enumerate(
+                    (
+                        self.vfd_telemetry[config.SLAVE_ID_TAMBOR],
+                        self.vfd_telemetry[config.SLAVE_ID_VENTILADOR],
+                    ),
+                    start=1,
+                )
+                if telemetry.get("status") not in (0, None)
+            ]
+            alarm = "; ".join(vfd_faults) if vfd_faults else "OK"
+
+        return {
+            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "modo": self.operation_mode,
+            "estado": getattr(self.worker.estado_actual, "name", "DESCONOCIDO"),
+            "temp_prod": process_values["temp_prod"],
+            "temp_gas": process_values["temp_gas"],
+            "temp_enf1": process_values["temp_enf1"],
+            "temp_enf2": process_values["temp_enf2"],
+            "presion_mbar": process_values["presion_mbar"],
+            "oxigeno_pct": process_values["oxigeno_pct"],
+            "humedad_hr": process_values["humedad_hr"],
+            "freq_m1_hz": freq_m1,
+            "freq_m2_hz": freq_m2,
+            "reles_mask": relay_mask,
+            "alarma": alarm,
+            "calidad": quality,
+        }
+
+    def _publish_mqtt_telemetry(self):
+        try:
+            self.mqtt_bridge.publicar_telemetria(
+                self._mqtt_telemetry_snapshot()
+            )
+        except (TypeError, ValueError, RuntimeError):
+            logging.exception("No se pudo preparar la telemetría MQTT.")
 
     @staticmethod
     def _frequency_to_rpm(freq_hz):
@@ -892,7 +1092,7 @@ class MainWindow(QMainWindow):
         mode = (
             "PRUEBAS — SIMULACIÓN"
             if self.hardware_outputs.simulation_only
-            else "PRUEBAS — S/S HABILITADA"
+            else "PRUEBAS — S/S DESHABILITADA"
         )
         self.lbl_estado_proceso.setText(f"●  {mode}")
         self.test_mode_window.show()
@@ -975,6 +1175,7 @@ class MainWindow(QMainWindow):
         rows = [
             ("Sistema", "Aplicación", config.APP_NAME, ""),
             ("Sistema", "Versión", config.APP_VERSION, ""),
+            ("Sistema", "MQTT", self._mqtt_status, ""),
             ("Sistema", "Actualización HMI", config.REFRESH_TIME, "ms"),
             ("Proceso", "Estado", self.lbl_estado_proceso.text().removeprefix("Estado: "), ""),
             ("Proceso", "En ejecución", self.worker.ejecutando, ""),
@@ -1072,6 +1273,15 @@ class MainWindow(QMainWindow):
 
     def iniciar_proceso_secado(self):
         if not self.worker.isRunning():
+            if self.operation_mode != config.MODO_OPERACION_REAL:
+                QMessageBox.information(
+                    self,
+                    "Modo de pruebas",
+                    "PRUEBAS / SIMULACIÓN no inicia el proceso ni acciona "
+                    "salidas automáticamente. Usa PRUEBAS para validar "
+                    "dispositivos individualmente.",
+                )
+                return
             if (
                 self._prepare_relay_test_worker is not None
                 and self._prepare_relay_test_worker.isRunning()
@@ -1087,6 +1297,10 @@ class MainWindow(QMainWindow):
                 return
             self._record_history("Operación", "Inicio de proceso solicitado")
             self.worker.start()
+
+    def actualizar_mediciones_proceso(self, measurements):
+        """Publica una muestra física validada para el precheck y MQTT."""
+        self.process_measurements.update(measurements)
 
     def detener_proceso(self):
         if self.worker.isRunning():
@@ -1149,6 +1363,7 @@ class MainWindow(QMainWindow):
         event.ignore()
         self._close_requested = True
         self.timer.stop()
+        self.mqtt_timer.stop()
         self._request_safe_shutdown(close_after=True)
 
     def _request_safe_shutdown(self, close_after=False):
@@ -1202,12 +1417,17 @@ class MainWindow(QMainWindow):
             self._request_safe_shutdown(close_after=True)
 
     def _wait_for_workers_before_close(self):
+        if self._mqtt_stop_worker is None:
+            self._mqtt_stop_worker = _MqttStopWorker(self.mqtt_bridge, self)
+            self._mqtt_stop_worker.start()
+
         active_workers = (
             self.worker,
             self._prepare_relay_test_worker,
             self._connection_worker,
             self._telemetry_worker,
             self._vfd_operation_worker,
+            self._mqtt_stop_worker,
         )
         if any(worker is not None and worker.isRunning() for worker in active_workers):
             QTimer.singleShot(50, self._wait_for_workers_before_close)

@@ -65,6 +65,7 @@ class ProcessView(QWidget):
 
         self.sensor_hitboxes = {}
         self.sensor_presionado = None
+        self._sensor_layout_cache = None
 
         self.image_path = os.path.join("resources", "hmi_background2.png")
         if os.path.exists(self.image_path):
@@ -103,6 +104,7 @@ class ProcessView(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._sensor_layout_cache = None
         image_rect = self._image_rect()
         for arrow, anim, start_ratio, end_ratio in self.flechas:
             was_running = anim.state() == QPropertyAnimation.Running
@@ -222,7 +224,7 @@ class ProcessView(QWidget):
     def _draw_floating_sensors(self, painter):
         painter.setFont(QFont("DejaVu Sans", 7, QFont.Bold))
         metrics = painter.fontMetrics()
-        for sensor_id, data in self.sensores.items():
+        for sensor_id, data, rect in self._sensor_layout():
             value = data.get("valor")
             value_text = (
                 f"{value:.1f}"
@@ -232,32 +234,84 @@ class ProcessView(QWidget):
             if data["unidad"]:
                 value_text = f"{value_text} {data['unidad']}"
 
-            width = min(124, max(94, metrics.horizontalAdvance(data["nombre"]) + metrics.horizontalAdvance(value_text) + 16))
-            height = 20
-            x_ratio, y_ratio = data["pos"]
-            x = int(x_ratio * self.width() - width / 2)
-            y = int(y_ratio * self.height() - height / 2)
-            rect = QRect(x, y, width, height)
-            if rect.left() < 2:
-                rect.moveLeft(2)
-            if rect.right() >= self.width() - 2:
-                rect.moveRight(self.width() - 3)
-            if rect.top() < 2:
-                rect.moveTop(2)
-            if rect.bottom() >= self.height() - 2:
-                rect.moveBottom(self.height() - 3)
-
             painter.setPen(QPen(QColor(data["color"]), 2))
             painter.setBrush(QColor(19, 23, 29, 220))
             painter.drawRoundedRect(rect, 3, 3)
             painter.setPen(QColor("#B7C0C9"))
             label_rect = rect.adjusted(5, 0, -2, 0)
-            label_rect.setWidth(metrics.horizontalAdvance(data["nombre"]) + 2)
+            label_rect.setWidth(
+                min(metrics.horizontalAdvance(data["nombre"]) + 2, rect.width() - 12)
+            )
             value_rect = QRect(label_rect.right() + 2, rect.y(), rect.right() - label_rect.right() - 5, rect.height())
             painter.drawText(label_rect, Qt.AlignVCenter | Qt.AlignLeft, data["nombre"])
             painter.setPen(QColor("#F9FAFB"))
             painter.drawText(value_rect, Qt.AlignVCenter | Qt.AlignRight, value_text)
             self.sensor_hitboxes[sensor_id] = rect
+
+    def _sensor_layout(self):
+        size = self.size()
+        if self._sensor_layout_cache is not None:
+            cached_size, layout = self._sensor_layout_cache
+            if cached_size == size:
+                return layout
+
+        width = 120
+        height = 22
+        margin = 2
+        top_limit = 29
+        max_x = max(margin, self.width() - width - margin)
+        max_y = max(top_limit, self.height() - height - margin)
+        x_step = width + 6
+        y_step = height + 4
+        placed = []
+        layout = []
+
+        for sensor_id, data in self.sensores.items():
+            target_x = int(data["pos"][0] * self.width() - width / 2)
+            target_y = int(data["pos"][1] * self.height() - height / 2)
+            x_offsets = [0]
+            y_offsets = [0]
+            for step in range(1, self.width() // x_step + 2):
+                x_offsets.extend((-step * x_step, step * x_step))
+            for step in range(1, self.height() // y_step + 2):
+                y_offsets.extend((-step * y_step, step * y_step))
+
+            candidates = sorted(
+                (
+                    (dx * dx + dy * dy, target_x + dx, target_y + dy)
+                    for dx in x_offsets
+                    for dy in y_offsets
+                ),
+                key=lambda candidate: candidate[0],
+            )
+            rect = None
+            for _, x, y in candidates:
+                candidate = QRect(
+                    min(max_x, max(margin, x)),
+                    min(max_y, max(top_limit, y)),
+                    width,
+                    height,
+                )
+                padded_candidate = candidate.adjusted(-2, -2, 2, 2)
+                if all(
+                    not padded_candidate.intersects(existing.adjusted(-2, -2, 2, 2))
+                    for existing in placed
+                ):
+                    rect = candidate
+                    break
+
+            if rect is None:
+                rect = QRect(
+                    min(max_x, max(margin, target_x)),
+                    min(max_y, max(top_limit, target_y)),
+                    width,
+                    height,
+                )
+            placed.append(rect)
+            layout.append((sensor_id, data, rect))
+
+        self._sensor_layout_cache = (size, layout)
+        return layout
 
     def _draw_actuators(self, painter):
         painter.setFont(QFont("DejaVu Sans", 6, QFont.Bold))

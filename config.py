@@ -130,6 +130,24 @@ ENABLE_REAL_RS485_VFD = False
 ENABLE_REAL_RS485_DAQ = True
 ENABLE_REAL_I2C_GPIO = True
 
+MQTT_BROKER = "sia.utalca.cl"
+MQTT_PORT = 1883
+MQTT_TELEMETRY_TOPIC = "sensores/liofilizadora/real"
+MQTT_PUBLISH_INTERVAL_MS = 5000
+MQTT_CREDENTIALS_FILE = os.path.join(
+    os.path.expanduser("~"),
+    ".config",
+    "secador_hmi",
+    "mqtt.ini",
+)
+
+MODO_OPERACION_PRUEBAS = "PRUEBAS"
+MODO_OPERACION_REAL = "REAL"
+PROCESS_MEASUREMENT_MAX_AGE_S = 5.0
+# Habilitar solo cuando el mapeo DAQ y los criterios de término de cada fase
+# hayan sido implementados y validados en la puesta en marcha.
+ENABLE_REAL_PROCESS_SEQUENCE = False
+
 RELAY_VACUUM_PUMP = 0
 RELAY_VACUUM_VALVE = 1
 RELAY_N2_VALVE = 2
@@ -393,6 +411,37 @@ RECETA_DEFAULT = {
 # No omiten umbrales, interlocks ni verificaciones de seguridad.
 MODO_DEMO_RAPIDO = False
 DEMO_PERMITE_SALIDAS_HARDWARE = False
+PROCESS_CRITICAL_INPUTS_BY_PHASE = {
+    EstadoLiofilizadora.WARMUP_BOMBA: ("presion_mbar",),
+    EstadoLiofilizadora.EVACUACION_VACIO: ("presion_mbar",),
+    EstadoLiofilizadora.INERTIZACION_N2: ("presion_mbar", "oxigeno_pct"),
+    EstadoLiofilizadora.CONGELACION_IQF: (
+        "temp_prod",
+        "temp_enf1",
+        "temp_enf2",
+    ),
+    EstadoLiofilizadora.SECADO_PRIMARIO: (
+        "temp_prod",
+        "temp_gas",
+        "temp_enf1",
+        "temp_enf2",
+        "presion_mbar",
+    ),
+    EstadoLiofilizadora.SECADO_SECUNDARIO: (
+        "temp_prod",
+        "temp_gas",
+        "temp_enf1",
+        "temp_enf2",
+        "presion_mbar",
+        "humedad_hr",
+    ),
+    EstadoLiofilizadora.ENFRIAMIENTO_FINAL: (
+        "temp_prod",
+        "temp_gas",
+        "temp_enf1",
+        "temp_enf2",
+    ),
+}
 RECETA_DEMO_RAPIDO = {
     EstadoLiofilizadora.PRE_CHECK: {"duracion_s": 5},
     EstadoLiofilizadora.WARMUP_BOMBA: {"duracion_s": 10},

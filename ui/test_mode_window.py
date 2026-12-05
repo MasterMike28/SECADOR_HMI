@@ -182,13 +182,54 @@ class _PCF8575ReadWorker(QThread):
             self.completed.emit(False, f"Lectura I2C fallida: {exc}")
 
 
+class _SSControlWorker(QThread):
+    completed = Signal(bool, bool, str)
+    state_changed = Signal(bool)
+
+    def __init__(self, outputs, enable, parent=None):
+        super().__init__(parent)
+        self.outputs = outputs
+        self.enable = enable
+
+    def run(self):
+        try:
+            self.outputs.habilitar_ss(False)
+            self.state_changed.emit(False)
+            self.outputs.apagar_todo()
+            if self.enable:
+                if self.outputs.simulation_only:
+                    raise RuntimeError(
+                        "El PCF8575 físico no está inicializado; S/S no se habilita."
+                    )
+                if not self.outputs.habilitar_ss(True):
+                    raise RuntimeError(
+                        "El controlador rechazó habilitar S/S."
+                    )
+                self.state_changed.emit(True)
+            self.completed.emit(
+                True,
+                self.enable,
+                "S/S habilitada (GPIO 18 bajo)."
+                if self.enable
+                else "S/S deshabilitada (GPIO 18 alto); PCF8575 en 0x0000.",
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            error = str(exc)
+            try:
+                self.outputs.apagar_por_seguridad()
+            except (OSError, RuntimeError, ValueError) as safe_exc:
+                error += f" No se pudo confirmar el estado seguro: {safe_exc}"
+            self.completed.emit(False, False, error)
+
+
 class _PCF8575HoldWorker(QThread):
     activated = Signal(int)
     completed = Signal(int, bool, bool, str)
 
-    def __init__(self, channel, parent=None):
+    def __init__(self, channel, outputs, parent=None):
         super().__init__(parent)
         self.channel = channel
+        self.outputs = outputs
         self._release_requested = threading.Event()
 
     def request_release(self):
@@ -199,31 +240,20 @@ class _PCF8575HoldWorker(QThread):
         safe_state_error = None
         timed_out = False
         try:
-            with _I2C_LOCK, SMBus(config.I2C_BUS) as bus:
-                try:
-                    _write_pcf8575_word(bus, config.PCF8575_SAFE_STATE)
-                    if not self._release_requested.is_set():
-                        bit_mask = 1 << self.channel
-                        active_state = config.PCF8575_SAFE_STATE
-                        active_bit_high = not config.PCF8575_RELAY_ACTIVE_LOW
-                        if active_bit_high:
-                            active_state |= bit_mask
-                        else:
-                            active_state &= ~bit_mask
-                        _write_pcf8575_word(bus, active_state)
-                        self.activated.emit(self.channel)
-                        timed_out = not self._release_requested.wait(
-                            _MAX_HOLD_DURATION_S
-                        )
-                except (OSError, ValueError) as exc:
-                    activation_error = exc
-                finally:
-                    try:
-                        _write_pcf8575_word(bus, config.PCF8575_SAFE_STATE)
-                    except (OSError, ValueError) as exc:
-                        safe_state_error = exc
-        except (OSError, ValueError) as exc:
+            self.outputs.apagar_todo()
+            if not self._release_requested.is_set():
+                self.outputs.set_relay(self.channel, True)
+                self.activated.emit(self.channel)
+                timed_out = not self._release_requested.wait(
+                    _MAX_HOLD_DURATION_S
+                )
+        except (OSError, RuntimeError, ValueError) as exc:
             activation_error = exc
+        finally:
+            try:
+                self.outputs.apagar_todo()
+            except (OSError, RuntimeError, ValueError) as exc:
+                safe_state_error = exc
 
         errors = []
         if activation_error is not None:
@@ -259,6 +289,7 @@ class TestModeWindow(QDialog):
         self.setFixedSize(760, 440)
         self._i2c_worker = None
         self._pulse_worker = None
+        self._ss_worker = None
         self._rs485_test_window = None
         self._ebyte_pt100_window = None
         self._waveshare_analog_window = None
@@ -289,7 +320,8 @@ class TestModeWindow(QDialog):
 
         caution = QLabel(
             "Antes de pulsar: alimentación de las cargas en K1–K8 aislada y "
-            "verificada sin tensión. El relé interno sí conmutará. "
+            "verificada sin tensión. HABILITAR S/S energiza el común del "
+            "módulo y puede hacer conmutar relés. "
             "Los nombres de las funciones son provisionales."
         )
         caution.setWordWrap(True)
@@ -301,9 +333,22 @@ class TestModeWindow(QDialog):
             "y sin tensión."
         )
         self.contact_loads_isolated.toggled.connect(
-            self._update_pulse_buttons_enabled
+            self._update_isolation_controls
         )
         layout.addWidget(self.contact_loads_isolated)
+        ss_controls = QHBoxLayout()
+        self.ss_status_label = QLabel()
+        self.ss_enable_button = QPushButton("HABILITAR S/S")
+        self.ss_enable_button.setMaximumWidth(125)
+        self.ss_enable_button.clicked.connect(self.enable_ss)
+        self.ss_disable_button = QPushButton("CORTAR S/S")
+        self.ss_disable_button.setMaximumWidth(110)
+        self.ss_disable_button.clicked.connect(self.disable_ss)
+        ss_controls.addWidget(self.ss_status_label, 1)
+        ss_controls.addWidget(self.ss_enable_button)
+        ss_controls.addWidget(self.ss_disable_button)
+        layout.addLayout(ss_controls)
+        self._update_ss_controls()
 
         self.table = QTableWidget(_RELAY_INPUT_COUNT, 6)
         self.table.setHorizontalHeaderLabels(
@@ -357,13 +402,13 @@ class TestModeWindow(QDialog):
         buttons = QHBoxLayout()
         self.read_i2c_button = QPushButton("LEER I2C (NO ESCRIBE)")
         self.read_i2c_button.clicked.connect(self.test_pcf8575_read_only)
-        self.read_i2c_button.setMaximumWidth(165)
+        self.read_i2c_button.setMaximumWidth(145)
         self.read_rs485_button = QPushButton("PROBAR RS485 (LECTURA)")
         self.read_rs485_button.clicked.connect(self.open_rs485_test)
-        self.read_rs485_button.setMaximumWidth(185)
+        self.read_rs485_button.setMaximumWidth(165)
         self.read_pt100_button = QPushButton("PT100 EBYTE")
         self.read_pt100_button.clicked.connect(self.open_ebyte_pt100_test)
-        self.read_pt100_button.setMaximumWidth(120)
+        self.read_pt100_button.setMaximumWidth(105)
         self.close_button = QPushButton("CERRAR")
         self.close_button.setStyleSheet(
             "QPushButton { background-color: #303740; border-color: #414B57; }"
@@ -573,6 +618,7 @@ class TestModeWindow(QDialog):
             isolated
             and self._pulse_worker is None
             and self._i2c_worker is None
+            and self._ss_worker is None
             and not self._output_state_unknown
         )
         for channel, button in enumerate(self._channel_buttons):
@@ -581,12 +627,134 @@ class TestModeWindow(QDialog):
                 and (self._active_channel is None or channel == self._active_channel)
             )
 
+    def _update_isolation_controls(self, isolated):
+        self._update_pulse_buttons_enabled(isolated)
+        self._update_ss_controls()
+
+    def _hardware_outputs(self):
+        return getattr(self.parent(), "hardware_outputs", None)
+
+    def _update_ss_controls(self):
+        outputs = self._hardware_outputs()
+        physical_ready = (
+            outputs is not None
+            and not outputs.simulation_only
+            and outputs.bus is not None
+            and outputs.ss_enable_device is not None
+        )
+        busy = (
+            self._ss_worker is not None and self._ss_worker.isRunning()
+        ) or self._i2c_worker is not None or self._pulse_worker is not None
+        self.ss_enable_button.setEnabled(
+            physical_ready
+            and self.contact_loads_isolated.isChecked()
+            and not busy
+        )
+        self.ss_disable_button.setEnabled(physical_ready and not busy)
+        if not physical_ready:
+            self.ss_status_label.setText("S/S: hardware físico no disponible")
+            self.ss_status_label.setStyleSheet(f"color: {ERROR};")
+        elif outputs.ss_enabled:
+            self.ss_status_label.setText("S/S: HABILITADA — GPIO 18 bajo")
+            self.ss_status_label.setStyleSheet(f"color: {ERROR}; font-weight: bold;")
+        else:
+            self.ss_status_label.setText("S/S: deshabilitada — GPIO 18 alto")
+            self.ss_status_label.setStyleSheet(f"color: {SUCCESS};")
+
+    def _start_ss_control(self, enable):
+        if self._ss_worker is not None and self._ss_worker.isRunning():
+            return
+        outputs = self._hardware_outputs()
+        process_worker = getattr(self.parent(), "worker", None)
+        if process_worker is not None and process_worker.isRunning():
+            self.result_label.setText(
+                "Control de S/S bloqueado: detén primero el proceso."
+            )
+            self.result_label.setStyleSheet(f"color: {ERROR};")
+            return
+        if outputs is None:
+            self.result_label.setText("No hay controlador de salidas disponible.")
+            self.result_label.setStyleSheet(f"color: {ERROR};")
+            return
+        if self._i2c_worker is not None or self._pulse_worker is not None:
+            self.result_label.setText(
+                "Control de S/S bloqueado: espera a que termine la operación I2C."
+            )
+            self.result_label.setStyleSheet(f"color: {ERROR};")
+            return
+        if enable and not self.contact_loads_isolated.isChecked():
+            self.result_label.setText(
+                "Confirma primero que las cargas conectadas a K1–K8 están "
+                "aisladas y sin tensión."
+            )
+            self.result_label.setStyleSheet(f"color: {ERROR};")
+            return
+        if outputs.simulation_only:
+            self.result_label.setText(
+                "Control de S/S bloqueado: el hardware físico no está listo."
+            )
+            self.result_label.setStyleSheet(f"color: {ERROR};")
+            return
+
+        self.ss_enable_button.setEnabled(False)
+        self.ss_disable_button.setEnabled(False)
+        self.result_label.setText(
+            "Preparando salidas seguras y cambiando GPIO 18…"
+        )
+        self.result_label.setStyleSheet(f"color: {WARNING};")
+        self._ss_worker = _SSControlWorker(outputs, enable, self)
+        self._ss_worker.completed.connect(self._ss_control_complete)
+        self._ss_worker.state_changed.connect(self._ss_state_changed)
+        self._ss_worker.finished.connect(self._ss_control_finished)
+        self._update_pulse_buttons_enabled(
+            self.contact_loads_isolated.isChecked()
+        )
+        self._ss_worker.start()
+
+    def enable_ss(self):
+        self._start_ss_control(True)
+
+    def disable_ss(self):
+        self._start_ss_control(False)
+
+    def _ss_control_complete(self, success, enabled, message):
+        self.result_label.setText(message)
+        self.result_label.setStyleSheet(
+            f"color: {SUCCESS if success else ERROR};"
+        )
+        self._update_ss_controls()
+
+    def _ss_state_changed(self, enabled):
+        if enabled:
+            self.ss_status_label.setText("S/S: HABILITADA — GPIO 18 bajo")
+            self.ss_status_label.setStyleSheet(
+                f"color: {ERROR}; font-weight: bold;"
+            )
+            self.result_label.setText(
+                "GPIO 18 bajo: S/S habilitada."
+            )
+        else:
+            self.ss_status_label.setText("S/S: deshabilitada — GPIO 18 alto")
+            self.ss_status_label.setStyleSheet(f"color: {SUCCESS};")
+            self.result_label.setText(
+                "GPIO 18 alto: S/S cortada; terminando de asegurar el PCF8575…"
+            )
+        self.result_label.setStyleSheet(f"color: {WARNING};")
+
+    def _ss_control_finished(self):
+        self._ss_worker = None
+        self._update_ss_controls()
+        self._update_pulse_buttons_enabled(
+            self.contact_loads_isolated.isChecked()
+        )
+
     def test_pcf8575_read_only(self):
         if self._i2c_worker is not None and self._i2c_worker.isRunning():
             return
-        if self._pulse_worker is not None:
+        if self._pulse_worker is not None or self._ss_worker is not None:
             return
         self.read_i2c_button.setEnabled(False)
+        self._update_ss_controls()
         self.result_label.setText("Leyendo dos bytes del expansor; no se escribe ningún dato…")
         self._i2c_worker = _PCF8575ReadWorker(self)
         self._i2c_worker.completed.connect(self._show_i2c_result)
@@ -626,7 +794,11 @@ class TestModeWindow(QDialog):
             raise ValueError(f"Canal de prueba fuera de rango: {channel}")
         if not self.contact_loads_isolated.isChecked():
             return
-        if self._i2c_worker is not None or self._pulse_worker is not None:
+        if (
+            self._i2c_worker is not None
+            or self._pulse_worker is not None
+            or self._ss_worker is not None
+        ):
             return
 
         parent_window = self.parent()
@@ -664,7 +836,12 @@ class TestModeWindow(QDialog):
             f"mantén pulsado. Corte automático a los {_MAX_HOLD_DURATION_S:.0f} s."
         )
         self.result_label.setStyleSheet(f"color: {WARNING};")
-        self._pulse_worker = _PCF8575HoldWorker(channel, self)
+        self._pulse_worker = _PCF8575HoldWorker(
+            channel,
+            hardware_outputs,
+            self,
+        )
+        self._update_ss_controls()
         self._pulse_worker.activated.connect(self._show_output_active)
         self._pulse_worker.completed.connect(self._show_pulse_result)
         self._pulse_worker.finished.connect(self._pulse_finished)
@@ -726,6 +903,7 @@ class TestModeWindow(QDialog):
     def _i2c_finished(self):
         self.read_i2c_button.setEnabled(True)
         self._i2c_worker = None
+        self._update_ss_controls()
         self._update_pulse_buttons_enabled(
             self.contact_loads_isolated.isChecked()
         )
@@ -737,11 +915,19 @@ class TestModeWindow(QDialog):
             button.setText("MANTENER")
         self.read_i2c_button.setEnabled(True)
         self.contact_loads_isolated.setEnabled(True)
+        self._update_ss_controls()
         self._update_pulse_buttons_enabled(
             self.contact_loads_isolated.isChecked()
         )
 
     def closeEvent(self, event):
+        if self._ss_worker is not None and self._ss_worker.isRunning():
+            self.result_label.setText(
+                "Espera a que termine el cambio de S/S antes de cerrar."
+            )
+            event.ignore()
+            return
+
         hardware_outputs = getattr(self.parent(), "hardware_outputs", None)
         if hardware_outputs is not None:
             try:
@@ -756,6 +942,7 @@ class TestModeWindow(QDialog):
 
         workers = [
             self._i2c_worker,
+            self._ss_worker,
             self._pulse_worker,
             (
                 self._rs485_test_window._worker
