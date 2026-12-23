@@ -12,6 +12,7 @@ import config
 from gpio.pcf8575 import PCF8575RelayController
 from gpio.sensor_inductivo import SensorPuertaInductivo
 from gpio.sensor_optico import CameraOpticalSensor
+from gpio.sensores_gpio import SafetyInputs
 from modbus.rs485 import GtakeRS485Master
 
 try:
@@ -109,6 +110,7 @@ class LiofilizadoraWorker(QThread):
     estado_cambiado = Signal(str)
     progreso_etapa = Signal(str, int, int)
     solicitar_confirmacion = Signal(str, str, float, str)
+    solicitar_confirmacion_vacio = Signal(bool)
     alerta_emitida = Signal(str)
 
     simulation_only = True
@@ -170,6 +172,7 @@ class LiofilizadoraWorker(QThread):
         )
         self.sensor_puerta = _SimulatedDoorSensor(True)
         self.sensor_optico = _SimulatedOpticalSensor()
+        self.safety_inputs = None
 
         self.ejecutando = False
         self.confirmado = False
@@ -182,6 +185,7 @@ class LiofilizadoraWorker(QThread):
         self._compressor_on = False
         self._last_compressor_off_at = None
         self._heater_on = False
+        self._vacuum_manual_confirmed = False
 
     @property
     def simulation_only(self):
@@ -196,9 +200,39 @@ class LiofilizadoraWorker(QThread):
             if not exito:
                 self._stop_requested = True
 
+    @Slot(bool)
+    def confirmar_vacio_alcanzado(self, confirmado=True):
+        if confirmado:
+            self._vacuum_manual_confirmed = True
+        else:
+            self._stop_requested = True
+
+    def _wait_for_manual_vacuum_confirmation(self):
+        self.alerta_emitida.emit(
+            "Vacío sin sensor automático: confirme manualmente en la HMI "
+            "cuando alcance el vacío."
+        )
+        while self.ejecutando and not self._stop_requested:
+            if self._vacuum_manual_confirmed:
+                if not self._close_vacuum_safely():
+                    return False
+                self.solicitar_confirmacion_vacio.emit(False)
+                return True
+            self.msleep(50)
+        self.solicitar_confirmacion_vacio.emit(False)
+        return False
+
     def run(self):
         self.ejecutando = True
         self._stop_requested = False
+        if (
+            self.safety_inputs is not None
+            and self.safety_inputs.estop_activo()
+        ):
+            self.alerta_emitida.emit("E-STOP activo al arrancar.")
+            self.ejecutando = False
+            self._set_state(config.EstadoLiofilizadora.FALLA_EMERGENCIA)
+            return
         if self.operation_mode == config.MODO_OPERACION_PRUEBAS:
             self.alerta_emitida.emit(
                 "Ciclo bloqueado: PRUEBAS / SIMULACIÓN no acciona "
@@ -228,6 +262,14 @@ class LiofilizadoraWorker(QThread):
                 self._ensure_phase_measurements(state)
                 self._set_state(state)
                 self._apply_phase(state)
+                if (
+                    state == config.EstadoLiofilizadora.EVACUACION_VACIO
+                    and not config.ENABLE_VACUUM_SENSOR
+                ):
+                    self._vacuum_manual_confirmed = False
+                    self.solicitar_confirmacion_vacio.emit(True)
+                    if not self._wait_for_manual_vacuum_confirmation():
+                        return
                 if not self._run_phase_duration(state):
                     return
 
@@ -269,10 +311,14 @@ class LiofilizadoraWorker(QThread):
     def _initialize_process_inputs(self):
         if not config.ENABLE_REAL_I2C_GPIO:
             return
-        self.sensor_puerta = SensorPuertaInductivo(
-            pin=config.GPIO_DOOR_SW,
-            bounce_time=config.BOUNCE_DOOR_SW,
+        self.safety_inputs = SafetyInputs(
+            emergency_callback=self._physical_estop,
+            door_callback=self._physical_door_changed,
         )
+        if self.safety_inputs.puerta_cerrada():
+            self.sensor_puerta = _SimulatedDoorSensor(True)
+        else:
+            self.sensor_puerta = _SimulatedDoorSensor(False)
         self.sensor_optico = CameraOpticalSensor(
             pin=config.GPIO_OPTICO,
             bounce_time=config.BOUNCE_OPTICO,
@@ -299,6 +345,10 @@ class LiofilizadoraWorker(QThread):
             ("puerta cerrada", self.sensor_puerta.esta_cerrada()),
             ("PCF8575 en estado seguro", self.outputs.state_mask == config.PCF8575_SAFE_STATE),
         ]
+        if self.safety_inputs is not None:
+            checks.append(
+                ("E-Stop normal", not self.safety_inputs.estop_activo())
+            )
         physical_mode = self.operation_mode == config.MODO_OPERACION_REAL
         if physical_mode:
             checks.extend([
@@ -454,6 +504,12 @@ class LiofilizadoraWorker(QThread):
         duration_ms = duration_s * 1000
         last_progress = -1
         while self.ejecutando and not self._stop_requested:
+            if (
+                self.safety_inputs is not None
+                and self.safety_inputs.estop_activo()
+            ):
+                self._stop_requested = True
+                raise RuntimeError("E-STOP activado durante la fase.")
             self._ensure_phase_measurements(state)
             if not self._door_interlock_ok():
                 self._set_heater(False)
@@ -551,7 +607,21 @@ class LiofilizadoraWorker(QThread):
     def _door_interlock_ok(self):
         if not config.ENABLE_REAL_I2C_GPIO:
             return True
+        if self.safety_inputs is not None:
+            return self.safety_inputs.puerta_cerrada()
         return self.sensor_puerta.esta_cerrada()
+
+    def _physical_estop(self):
+        self._stop_requested = True
+        self.ejecutando = False
+        self.alerta_emitida.emit("E-STOP físico activado.")
+        self._set_state(config.EstadoLiofilizadora.FALLA_EMERGENCIA)
+
+    def _physical_door_changed(self, closed):
+        if not closed:
+            self.alerta_emitida.emit(
+                "Puerta abierta: se requiere parada segura."
+            )
 
     def _set_drum_frequency(self, frequency_hz):
         self.vfd.fijar_frecuencia(config.SLAVE_ID_TAMBOR, frequency_hz)

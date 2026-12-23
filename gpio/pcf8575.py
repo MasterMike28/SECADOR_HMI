@@ -8,6 +8,7 @@ seguro antes de mostrar la HMI.
 
 import logging
 import threading
+import time
 
 import config
 
@@ -180,6 +181,12 @@ class PCF8575HardwareController:
             return
 
         self.simulation_only = False
+        time.sleep(0.050)
+        try:
+            self.habilitar_ss(True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logging.error("[PCF8575] Inicialización I2C correcta, pero no se pudo habilitar S/S: %s", exc)
+            self.habilitar_ss(False)
 
         logging.info(
             "[PCF8575] Bus %s, dirección 0x%02X inicializados; "
@@ -202,14 +209,29 @@ class PCF8575HardwareController:
                 return
             raise RuntimeError("El bus I2C del PCF8575 está cerrado.")
 
-        message = i2c_msg.write(
-            self.address,
-            (
-                state_mask & 0xFF,
-                (state_mask >> 8) & 0xFF,
-            ),
-        )
-        self.bus.i2c_rdwr(message)
+        def write_once():
+            message = i2c_msg.write(
+                self.address,
+                (
+                    state_mask & 0xFF,
+                    (state_mask >> 8) & 0xFF,
+                ),
+            )
+            self.bus.i2c_rdwr(message)
+
+        try:
+            write_once()
+        except OSError as exc:
+            if getattr(exc, "errno", None) != 5:
+                raise
+            logging.warning("[PCF8575] Errno 5 en I2C; reabriendo SMBus.")
+            try:
+                if self.bus is not None:
+                    self.bus.close()
+            finally:
+                self.bus = None
+            self.bus = SMBus(self.bus_id)
+            write_once()
         self.state_mask = state_mask
 
     def set_relay(self, channel, enabled):
@@ -226,6 +248,9 @@ class PCF8575HardwareController:
                 state_mask |= bit_mask
             else:
                 state_mask &= ~bit_mask
+            state_mask &= config.PCF8575_REGISTER_MASK
+            if state_mask == self.state_mask:
+                return self.state_mask
             self._write_state(state_mask & config.PCF8575_REGISTER_MASK)
             return self.state_mask
 
@@ -316,17 +341,8 @@ class PCF8575HardwareController:
                 except (OSError, RuntimeError, ValueError) as exc:
                     if first_error is None:
                         first_error = exc
-            if self.ss_enable_device is not None:
-                device = self.ss_enable_device
-                self.ss_enable_device = None
-                try:
-                    device.close()
-                except (GPIOZeroError, OSError, RuntimeError, ValueError) as exc:
-                    if first_error is None:
-                        first_error = RuntimeError(
-                            f"No se pudo liberar BCM {config.GPIO_SS_ENABLE}."
-                        )
-                        first_error.__cause__ = exc
+            # Conserva el objeto GPIO para que el pin de S/S siga en HIGH seguro
+            # hasta que el proceso termine de apagar el hardware.
             if first_error is not None:
                 raise first_error
 

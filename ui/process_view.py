@@ -165,6 +165,16 @@ class ProcessView(QWidget):
             self.sensores["PUERTA"]["color"] = (
                 SUCCESS if estado_puerta == "CERRADA" else ERROR
             )
+        if "P_VALV_01_OUT" in self.sensores:
+            vacuum_status = data.get("vacuum_status")
+            if vacuum_status:
+                self.sensores["P_VALV_01_OUT"]["valor"] = vacuum_status
+                self.sensores["P_VALV_01_OUT"]["unidad"] = ""
+                self.sensores["P_VALV_01_OUT"]["color"] = (
+                    SUCCESS
+                    if vacuum_status in ("OK", "CONFIRMADO")
+                    else "#FBBF24"
+                )
 
         motor_en_marcha = (self.vfd_data.get("freq_real") or 0) > 0.5
         ventilador_en_marcha = (self.vfd_data.get("m2_freq_hz") or 0) > 0.5

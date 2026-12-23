@@ -37,6 +37,9 @@ from gpio.pcf8575 import PCF8575HardwareController
 from gpio.state_machine import LiofilizadoraWorker, ProcessMeasurementStore
 from modbus.rs485 import GtakeRS485Master
 from modbus.mqtt_bridge import MqttBridge
+from modbus.sensores_extra import ExtraSensorReader
+from utils.csv_logger import BatchCSVLogger
+from ui.widgets.touch_keypad import AlphaKeypadDialog
 
 
 class _MqttStopWorker(QThread):
@@ -188,6 +191,24 @@ class _VFDTelemetryWorker(QThread):
             ),
         }
         self.completed.emit(data)
+
+
+class _ExtraSensorTelemetryWorker(QThread):
+    completed = Signal(object)
+
+    def __init__(self, reader, parent=None):
+        super().__init__(parent)
+        self.reader = reader
+
+    def run(self):
+        rotronic1 = self.reader.read_rotronic(config.ROTRONIC_1_PORT)
+        rotronic2 = self.reader.read_rotronic(config.ROTRONIC_2_PORT)
+        oxygen = self.reader.read_oxygen_percent()
+        self.completed.emit({
+            "rotronic1": rotronic1,
+            "rotronic2": rotronic2,
+            "oxigeno_pct": oxygen,
+        })
 
 
 class _VFDOperationWorker(QThread):
@@ -404,6 +425,7 @@ class MainWindow(QMainWindow):
         self._safety_worker = None
         self._connection_worker = None
         self._telemetry_worker = None
+        self._extra_sensor_worker = None
         self._vfd_operation_worker = None
         self._mqtt_stop_worker = None
         self._operation_dialog = None
@@ -453,6 +475,9 @@ class MainWindow(QMainWindow):
             measurement_store=self.process_measurements,
         )
         self.worker.solicitar_confirmacion.connect(self.mostrar_popup_etapa)
+        self.worker.solicitar_confirmacion_vacio.connect(
+            self.mostrar_confirmacion_vacio
+        )
         self.worker.estado_cambiado.connect(self.registrar_estado_proceso)
         self.worker.alerta_emitida.connect(self.registrar_alerta)
         
@@ -463,6 +488,14 @@ class MainWindow(QMainWindow):
         self._alarm_records = deque(maxlen=2000)
         self._history_records = deque(maxlen=5000)
         self._remote_command_records = deque(maxlen=100)
+        self._csv_logger = BatchCSVLogger()
+        self._csv_timer = None
+        self._extra_sensor_reader = ExtraSensorReader()
+        self.extra_sensor_telemetry = {
+            "rotronic1": None,
+            "rotronic2": None,
+            "oxigeno_pct": None,
+        }
         self._next_alarm_id = 1
         self._last_recorded_state = None
         self._record_history(
@@ -480,7 +513,11 @@ class MainWindow(QMainWindow):
         self.mqtt_timer = QTimer(self)
         self.mqtt_timer.timeout.connect(self._publish_mqtt_telemetry)
         self.mqtt_timer.start(config.MQTT_PUBLISH_INTERVAL_MS)
-        self.mqtt_bridge.start()
+        self._csv_timer = QTimer(self)
+        self._csv_timer.timeout.connect(self._log_csv_snapshot)
+        self._csv_timer.start(int(config.CSV_LOG_INTERVAL_S * 1000))
+        if config.ENABLE_MQTT_TELEMETRY:
+            self.mqtt_bridge.start()
 
     def create_ui(self):
         central = QWidget()
@@ -584,15 +621,24 @@ class MainWindow(QMainWindow):
         self.btn_stop.setToolTip("Detener el proceso y apagar las salidas controladas")
         self.btn_stop.clicked.connect(self.detener_proceso)
 
+        self.btn_rearm = QPushButton("REARMAR EMERGENCIA")
+        self.btn_rearm.setMinimumHeight(48)
+        self.btn_rearm.setStyleSheet(
+            "font-size: 13px; font-weight: bold; background-color: #374151; "
+            "color: white; border: 2px solid #FBBF24; border-radius: 7px;"
+        )
+        self.btn_rearm.clicked.connect(self.rearmar_emergencia)
+
         acciones_layout = QHBoxLayout()
         acciones_layout.setSpacing(8)
         acciones_layout.addWidget(self.btn_iniciar, 1)
         acciones_layout.addWidget(self.btn_stop, 1)
+        acciones_layout.addWidget(self.btn_rearm, 1)
         footer_layout.addLayout(acciones_layout)
 
         botones_nav = [
             "MOTOR CÁMARA", "CONFIG", "ALARMAS",
-            "HISTÓRICOS", "VARIABLES", "PRUEBAS", "PANTALLA",
+            "HISTÓRICOS", "VARIABLES", "PRUEBAS", "EXPORTAR CSV", "PANTALLA",
         ]
         self.btns = {}
 
@@ -628,6 +674,7 @@ class MainWindow(QMainWindow):
                 "HISTÓRICOS": "Consultar los estados y eventos de proceso de esta sesión",
                 "VARIABLES": "Ver las variables disponibles del sistema",
                 "PRUEBAS": "Control manual de salidas; solo probar con las cargas aisladas",
+                "EXPORTAR CSV": "Nombrar el lote y exportar el CSV a un pendrive",
                 "PANTALLA": "Alternar entre ventana y pantalla completa",
             }[texto])
             self.btns[texto] = boton
@@ -646,6 +693,7 @@ class MainWindow(QMainWindow):
         self.btns["HISTÓRICOS"].clicked.connect(self.abrir_ventana_historicos)
         self.btns["VARIABLES"].clicked.connect(self.abrir_ventana_variables)
         self.btns["PRUEBAS"].clicked.connect(self.abrir_modo_pruebas)
+        self.btns["EXPORTAR CSV"].clicked.connect(self.exportar_csv_tactil)
         self.btns["PANTALLA"].clicked.connect(self.alternar_pantalla_completa)
         
         self.process.motorClicked.connect(self.abrir_control_motor)
@@ -863,6 +911,18 @@ class MainWindow(QMainWindow):
             self._telemetry_worker.completed.connect(self._telemetry_complete)
             self._telemetry_worker.finished.connect(self._telemetry_finished)
             self._telemetry_worker.start()
+        if self._extra_sensor_worker is None:
+            self._extra_sensor_worker = _ExtraSensorTelemetryWorker(
+                self._extra_sensor_reader,
+                self,
+            )
+            self._extra_sensor_worker.completed.connect(
+                self._extra_sensor_complete
+            )
+            self._extra_sensor_worker.finished.connect(
+                self._extra_sensor_finished
+            )
+            self._extra_sensor_worker.start()
 
         tambor = self.vfd_telemetry[config.SLAVE_ID_TAMBOR]
         ventilador = self.vfd_telemetry[config.SLAVE_ID_VENTILADOR]
@@ -910,6 +970,19 @@ class MainWindow(QMainWindow):
             "sentido": self.vfd.sentido_actual if self.vfd else "STOP",
             "vueltas": vueltas,
             "puerta_cerrada": puerta,
+            "vacuum_status": (
+                "CONFIRMADO"
+                if getattr(self.worker, "_vacuum_manual_confirmed", False)
+                else (
+                    "ESPERA OK"
+                    if config.ENABLE_VACUUM_SENSOR is False
+                    and self.worker.estado_actual
+                    == config.EstadoLiofilizadora.EVACUACION_VACIO
+                    else "MANUAL"
+                    if config.ENABLE_VACUUM_SENSOR is False
+                    else "--"
+                )
+            ),
         }
         self.process.update_telemetry(datos_frescos)
 
@@ -926,6 +999,12 @@ class MainWindow(QMainWindow):
     def _remote_command_received(self, command):
         name = command["comando"]
         value = command.get("valor")
+        if name == "STOP_EMERGENCIA":
+            self.detener_proceso()
+            self._record_history(
+                "MQTT RX",
+                "STOP_EMERGENCIA recibido; parada solicitada.",
+            )
         if command.get("tipo") == "consigna":
             summary = (
                 f"Consigna {command['variable']} = {value:g}; "
@@ -995,6 +1074,10 @@ class MainWindow(QMainWindow):
             "presion_mbar",
             "oxigeno_pct",
             "humedad_hr",
+            "rotronic1_temp_c",
+            "rotronic1_hr_pct",
+            "rotronic2_temp_c",
+            "rotronic2_hr_pct",
         )
         process_values, quality = self.process_measurements.snapshot(
             process_names,
@@ -1138,6 +1221,10 @@ class MainWindow(QMainWindow):
             "presion_mbar": process_values["presion_mbar"],
             "oxigeno_pct": process_values["oxigeno_pct"],
             "humedad_hr": process_values["humedad_hr"],
+            "rotronic1_temp_c": process_values["rotronic1_temp_c"],
+            "rotronic1_hr_pct": process_values["rotronic1_hr_pct"],
+            "rotronic2_temp_c": process_values["rotronic2_temp_c"],
+            "rotronic2_hr_pct": process_values["rotronic2_hr_pct"],
             "freq_m1_hz": freq_m1,
             "freq_m2_hz": freq_m2,
             "reles_mask": relay_mask,
@@ -1192,6 +1279,59 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError, RuntimeError):
             logging.exception("No se pudo preparar la telemetría MQTT.")
 
+    def _start_csv_lote(self, lote_name="lote"):
+        try:
+            path = self._csv_logger.start(lote_name)
+            self._record_history("CSV", f"Lote iniciado: {path}")
+            self._log_csv_snapshot()
+        except (OSError, RuntimeError, ValueError) as exc:
+            logging.exception("No se pudo iniciar el CSV.")
+            QMessageBox.warning(
+                self,
+                "Registro CSV",
+                f"No se pudo crear el archivo del lote: {exc}",
+            )
+
+    def _log_csv_snapshot(self):
+        if self._csv_logger.path is None:
+            return
+        snapshot = self._mqtt_telemetry_snapshot()
+        tambor = self.vfd_telemetry[config.SLAVE_ID_TAMBOR]
+        ventilador = self.vfd_telemetry[config.SLAVE_ID_VENTILADOR]
+        relay_mask = snapshot.get("reles_mask")
+        row = {
+            "timestamp_iso": snapshot.get("timestamp"),
+            "etapa": snapshot.get("estado"),
+            "temp_prod_c": snapshot.get("temp_prod"),
+            "temp_gas_c": snapshot.get("temp_gas"),
+            "temp_enf1_c": snapshot.get("temp_enf1"),
+            "temp_enf2_c": snapshot.get("temp_enf2"),
+            "rotronic1_temp_c": snapshot.get("rotronic1_temp_c"),
+            "rotronic1_hr_pct": snapshot.get("rotronic1_hr_pct"),
+            "rotronic2_temp_c": snapshot.get("rotronic2_temp_c"),
+            "rotronic2_hr_pct": snapshot.get("rotronic2_hr_pct"),
+            "oxigeno_pct": snapshot.get("oxigeno_pct"),
+            "vacio_manual_ok": getattr(
+                self.worker,
+                "_vacuum_manual_confirmed",
+                False,
+            ),
+            "freq_m1_hz": tambor.get("freq_hz"),
+            "curr_m1_a": tambor.get("current_a"),
+            "freq_m2_hz": ventilador.get("freq_hz"),
+            "curr_m2_a": ventilador.get("current_a"),
+            "reles_mask_hex": (
+                f"0x{relay_mask:04X}" if isinstance(relay_mask, int) else None
+            ),
+            "estop_activo": getattr(
+                getattr(self.worker, "safety_inputs", None),
+                "estop_activo",
+                lambda: False,
+            )(),
+            "alarma": snapshot.get("alarma_texto"),
+        }
+        self._csv_logger.log(row)
+
     @staticmethod
     def _frequency_to_rpm(freq_hz):
         if freq_hz is None:
@@ -1225,6 +1365,62 @@ class MainWindow(QMainWindow):
 
     def _telemetry_finished(self):
         self._telemetry_worker = None
+
+    def _extra_sensor_complete(self, telemetry):
+        self.extra_sensor_telemetry = telemetry
+        oxygen = telemetry.get("oxigeno_pct")
+        if isinstance(oxygen, (int, float)):
+            self.process_measurements.update(
+                {"oxigeno_pct": oxygen}
+            )
+        rotronic1 = telemetry.get("rotronic1") or {}
+        rotronic2 = telemetry.get("rotronic2") or {}
+        measurements = {}
+        if isinstance(rotronic1.get("temperature_c"), (int, float)):
+            measurements["rotronic1_temp_c"] = rotronic1["temperature_c"]
+        if isinstance(rotronic1.get("humidity_pct"), (int, float)):
+            measurements["rotronic1_hr_pct"] = rotronic1["humidity_pct"]
+        if isinstance(rotronic2.get("temperature_c"), (int, float)):
+            measurements["rotronic2_temp_c"] = rotronic2["temperature_c"]
+        if isinstance(rotronic2.get("humidity_pct"), (int, float)):
+            measurements["rotronic2_hr_pct"] = rotronic2["humidity_pct"]
+        if measurements:
+            self.process_measurements.update(measurements)
+
+    def _extra_sensor_finished(self):
+        self._extra_sensor_worker = None
+
+    def exportar_csv_tactil(self):
+        keypad = AlphaKeypadDialog(
+            "Nombre del lote para exportar",
+            "lote_actual",
+            parent=self,
+        )
+        if keypad.exec() != QDialog.Accepted:
+            return
+        lote_name = keypad.obtener_texto().strip()
+        if not lote_name:
+            QMessageBox.warning(
+                self,
+                "Exportación CSV",
+                "Ingrese un nombre válido para el lote.",
+            )
+            return
+        if self._csv_logger.path is None:
+            self._start_csv_lote(lote_name)
+        destination, error = self._csv_logger.export_to_usb()
+        if destination:
+            QMessageBox.information(
+                self,
+                "Exportación CSV",
+                f"CSV copiado y sincronizado:\n{destination}",
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "Exportación CSV",
+                error,
+            )
 
     def abrir_ventana_variables(self):
         if self.variables_window is None:
@@ -1345,6 +1541,7 @@ class MainWindow(QMainWindow):
         if state_text != self._last_recorded_state:
             self._record_history("Estado", state_text, state_text)
             self._last_recorded_state = state_text
+            self._log_csv_snapshot()
         if any(
             term in state_text.lower()
             for term in ("emergencia", "abortado", "falla", "fallo")
@@ -1543,6 +1740,7 @@ class MainWindow(QMainWindow):
                 )
                 return
             self._record_history("Operación", "Inicio de proceso solicitado")
+            self._start_csv_lote("lote_actual")
             self.worker.start()
 
     def _send_mqtt_test_message(self):
@@ -1646,6 +1844,50 @@ class MainWindow(QMainWindow):
                 + " font-size: 13px;"
             )
 
+    def mostrar_confirmacion_vacio(self, solicitar):
+        if not solicitar:
+            return
+        respuesta = QMessageBox.question(
+            self,
+            "Confirmación de vacío",
+            "Confirma que el vacío se alcanzó manualmente y que es seguro "
+            "ejecutar Anti-Suckback.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if respuesta == QMessageBox.Yes:
+            self._record_history(
+                "Operación",
+                "Vacío confirmado manualmente por el operador",
+            )
+            self.worker.confirmar_vacio_alcanzado(True)
+        else:
+            self._record_history(
+                "Operación",
+                "Confirmación manual de vacío cancelada",
+            )
+            self.worker.confirmar_vacio_alcanzado(False)
+
+    def rearmar_emergencia(self):
+        safety_inputs = getattr(self.worker, "safety_inputs", None)
+        if safety_inputs is None or safety_inputs.estop_activo():
+            QMessageBox.warning(
+                self,
+                "Emergencia activa",
+                "El rearme solo es posible cuando el GPIO 17 vuelve a LOW "
+                "(contacto NC cerrado).",
+            )
+            return
+        if self.worker.isRunning():
+            QMessageBox.warning(
+                self,
+                "Proceso activo",
+                "Detén el proceso antes de realizar el rearme manual.",
+            )
+            return
+        self._record_history("Seguridad", "Rearme manual confirmado")
+        self.lbl_estado_proceso.setText("●  REPOSO")
+
     def mostrar_popup_etapa(self, etapa, parametro, valor, unidad):
         dialog = EtapaConfirmDialog(etapa, parametro, valor, unidad, parent=self)
         if dialog.exec() == QDialog.Accepted:
@@ -1683,6 +1925,8 @@ class MainWindow(QMainWindow):
         self._close_requested = True
         self.timer.stop()
         self.mqtt_timer.stop()
+        self._csv_timer.stop()
+        self._csv_logger.close()
         self._request_safe_shutdown(close_after=True)
 
     def _request_safe_shutdown(self, close_after=False):
@@ -1745,6 +1989,7 @@ class MainWindow(QMainWindow):
             self._prepare_relay_test_worker,
             self._connection_worker,
             self._telemetry_worker,
+            self._extra_sensor_worker,
             self._vfd_operation_worker,
             self._mqtt_stop_worker,
         )

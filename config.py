@@ -21,6 +21,8 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 RESOURCES_DIR = os.path.join(BASE_DIR, "resources")
 STYLES_DIR = os.path.join(BASE_DIR, "styles")
 
+os.makedirs(DATA_DIR, exist_ok=True)
+
 
 # ---------------------------------------------------------------------------
 # Pantalla y tema Dark Mode
@@ -59,6 +61,8 @@ RS485_PARITY = "N"
 RS485_STOPBITS = 2
 RS485_TIMEOUT = 0.15  # s
 RS485_INTER_FRAME_DELAY = 0.05  # s
+CSV_LOG_INTERVAL_S = 5.0
+USB_EXPORT_MOUNT_DIRS = ("/media", "/mnt")
 
 SLAVE_ID_TAMBOR = 1
 SLAVE_ID_VENTILADOR = 2
@@ -79,6 +83,24 @@ WAVESHARE_AI_REGISTER = 0x0000
 WAVESHARE_AI_CHANNEL_COUNT = 8
 WAVESHARE_AI_READ_FUNCTION_CODE = 4
 WAVESHARE_AI_SCALE_MA_PER_REGISTER = 0.001  # Registros en µA, presentación en mA.
+
+# Sensor de oxígeno NTRON Senz-Tx: escala lineal 4–20 mA.
+O2_AI_CHANNEL = 5
+O2_AI_REGISTER = 0x0005
+O2_CURRENT_MIN_MA = 3.5
+O2_CURRENT_4MA_UA = 4000
+O2_CURRENT_20MA_UA = 20000
+O2_PPM_AT_4MA = 0
+O2_PPM_AT_20MA = 1000
+O2_PPM_TO_PERCENT = 10000.0
+
+# Sondas Rotronic HC2A-S por UART nativo.
+ENABLE_ROTRONIC_SENSORS = True
+ROTRONIC_1_PORT = "/dev/ttyAMA0"
+ROTRONIC_2_PORT = "/dev/ttyAMA3"
+ROTRONIC_BAUDRATE = 19200
+ROTRONIC_TIMEOUT = 0.5
+ENABLE_VACUUM_SENSOR = False
 
 
 # ---------------------------------------------------------------------------
@@ -128,15 +150,16 @@ PCF8575_RELAY_ACTIVE_LOW = False
 
 # El puerto físico solo se abre por solicitud del operador; no inicia el VFD
 # automáticamente. La secuencia de proceso real permanece bloqueada aparte.
-ENABLE_REAL_RS485_VFD = True
+ENABLE_REAL_RS485_VFD = False
 ENABLE_REAL_RS485_DAQ = True
 ENABLE_REAL_I2C_GPIO = True
+ENABLE_MQTT_TELEMETRY = True
 
 MQTT_BROKER = "sia.utalca.cl"
 MQTT_PORT = 1883
 MQTT_TELEMETRY_TOPIC = "sensores/liofilizadora/real"
 MQTT_COMMAND_TOPIC = "app/liofilizadora/comandos"
-MQTT_PUBLISH_INTERVAL_MS = 60000
+MQTT_PUBLISH_INTERVAL_MS = 5000
 MQTT_CREDENTIALS_FILE = os.path.join(
     os.path.expanduser("~"),
     ".config",
@@ -192,6 +215,13 @@ GPIO_DOOR_SW = 27
 GPIO_SS_ENABLE = 18
 SS_ENABLE_ACTIVE_LOW = True
 GPIO_PULL_UP = True
+# Mantener el mapeo correcto: el sensor inductivo principal usa GPIO 6;
+# GPIO 27 pertenece a la puerta.
+SENSOR_GPIO = GPIO_OPTICO
+SENSOR_INDUCTIVO_GPIO = GPIO_INDUCTIVO
+SENSOR_PUERTA_GPIO = GPIO_DOOR_SW
+PIN_SENSOR_OPTICO = GPIO_OPTICO
+PIN_SENSOR_INDUCTIVO = GPIO_INDUCTIVO
 
 BOUNCE_OPTICO = 0.005  # s; preservar pulsos rápidos del tacómetro.
 BOUNCE_INDUCTIVO = 0.010  # s.
@@ -419,9 +449,9 @@ RECETA_DEFAULT = {
 MODO_DEMO_RAPIDO = False
 DEMO_PERMITE_SALIDAS_HARDWARE = False
 PROCESS_CRITICAL_INPUTS_BY_PHASE = {
-    EstadoLiofilizadora.WARMUP_BOMBA: ("presion_mbar",),
-    EstadoLiofilizadora.EVACUACION_VACIO: ("presion_mbar",),
-    EstadoLiofilizadora.INERTIZACION_N2: ("presion_mbar", "oxigeno_pct"),
+    EstadoLiofilizadora.WARMUP_BOMBA: (),
+    EstadoLiofilizadora.EVACUACION_VACIO: (),
+    EstadoLiofilizadora.INERTIZACION_N2: ("oxigeno_pct",),
     EstadoLiofilizadora.CONGELACION_IQF: (
         "temp_prod",
         "temp_enf1",
@@ -432,14 +462,12 @@ PROCESS_CRITICAL_INPUTS_BY_PHASE = {
         "temp_gas",
         "temp_enf1",
         "temp_enf2",
-        "presion_mbar",
     ),
     EstadoLiofilizadora.SECADO_SECUNDARIO: (
         "temp_prod",
         "temp_gas",
         "temp_enf1",
         "temp_enf2",
-        "presion_mbar",
         "humedad_hr",
     ),
     EstadoLiofilizadora.ENFRIAMIENTO_FINAL: (
@@ -514,10 +542,6 @@ SLAVE_ID = SLAVE_ID_TAMBOR
 I2C_BUS_ID = I2C_BUS
 PCF8575_I2C_ADDR = PCF8575_ADDR
 
-SENSOR_GPIO = GPIO_OPTICO
-SENSOR_INDUCTIVO_GPIO = GPIO_DOOR_SW  # El módulo heredado lo usa como puerta.
-PIN_SENSOR_OPTICO = GPIO_OPTICO
-PIN_SENSOR_INDUCTIVO = GPIO_INDUCTIVO
 
 CH_BOMBA_VACIO = RELAY_VACUUM_PUMP
 CH_COMPRESOR = RELAY_HEAT_PUMP_COMPRESSOR
