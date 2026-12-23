@@ -6,13 +6,14 @@ import time
 from urllib.parse import quote
 
 from smbus2 import SMBus, i2c_msg
-from PySide6.QtCore import QSettings, QThread, Signal, Qt
+from PySide6.QtCore import QEvent, QSettings, QThread, Signal, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QHeaderView,
     QHBoxLayout,
     QLabel,
@@ -28,6 +29,7 @@ import config
 from instrumentation import INSTRUMENTATION, OPTIONAL_INSTRUMENTATION
 from ui.ebyte_pt100_window import EbytePT100Window
 from ui.gpio_test_window import GPIODirectTestWindow
+from ui.hc2a_uart_window import HC2AUARTWindow
 from ui.rs485_test_window import RS485TestWindow
 from ui.theme import (
     ACCENT_TEXT,
@@ -41,6 +43,8 @@ from ui.waveshare_analog_window import WaveshareAnalogWindow
 _I2C_LOCK = threading.Lock()
 _RELAY_INPUT_COUNT = 8
 _MAX_HOLD_DURATION_S = 5.0
+_M1_JOG_TEST_MAX_HZ = 5.0
+_M1_JOG_TEST_MAX_DURATION_S = 3.0
 _TEST_RESULTS = ("Pendiente", "Correcto", "Falla", "Por definir", "No aplica")
 
 
@@ -71,8 +75,15 @@ def _build_test_inventory():
             "Pendiente",
         ),
         (
+            "Rotronic HC2A-S / UART",
+            "Captura pasiva RoASCII por UART a 19200 baud; no transmite "
+            "ni acciona salidas.",
+            "Pendiente",
+        ),
+        (
             "VFD tambor / GK610 (ID 1)",
-            "Consultar frecuencia, corriente y bus DC; prueba de solo lectura.",
+            "Leer telemetría y, con el mecanismo despejado, probar giro FWD "
+            "limitado a 5 Hz y 3 s.",
             "Pendiente",
         ),
         (
@@ -280,6 +291,219 @@ class _PCF8575HoldWorker(QThread):
         self.completed.emit(self.channel, success, timed_out, message)
 
 
+class _M1JogWorker(QThread):
+    completed = Signal(bool, str)
+
+    def __init__(self, vfd, parent=None):
+        super().__init__(parent)
+        self.vfd = vfd
+        self._stop_requested = threading.Event()
+
+    def request_stop(self):
+        self._stop_requested.set()
+
+    def run(self):
+        if (
+            self.vfd is None
+            or self.vfd.simulation_only
+            or self.vfd.instrument is None
+            or not config.ENABLE_REAL_RS485_VFD
+        ):
+            self.completed.emit(
+                False,
+                "Prueba bloqueada: el VFD real no está conectado.",
+            )
+            return
+
+        errors = []
+        run_commanded = False
+        try:
+            self.vfd.fijar_frecuencia(
+                config.SLAVE_ID_TAMBOR,
+                _M1_JOG_TEST_MAX_HZ,
+            )
+            if not self._stop_requested.is_set():
+                self.vfd.enviar_comando(
+                    config.SLAVE_ID_TAMBOR,
+                    config.CMD_RUN_FWD,
+                )
+                run_commanded = True
+                self._stop_requested.wait(_M1_JOG_TEST_MAX_DURATION_S)
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"falló la orden de marcha: {exc}")
+        finally:
+            try:
+                self.vfd.enviar_comando(
+                    config.SLAVE_ID_TAMBOR,
+                    config.CMD_STOP,
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                errors.append(f"no se pudo enviar STOP a M1: {exc}")
+            try:
+                self.vfd.fijar_frecuencia(config.SLAVE_ID_TAMBOR, 0.0)
+            except (OSError, RuntimeError, ValueError) as exc:
+                errors.append(f"no se pudo poner la consigna M1 en 0 Hz: {exc}")
+
+        if errors:
+            self.completed.emit(False, "; ".join(errors))
+        elif run_commanded:
+            self.completed.emit(
+                True,
+                "Prueba terminada: M1 recibió STOP y consigna 0 Hz.",
+            )
+        else:
+            self.completed.emit(
+                True,
+                "M1 detenido; se canceló la marcha antes de ejecutarla.",
+            )
+
+
+class M1JogTestWindow(QDialog):
+    """Pulso momentáneo de M1 con frecuencia y duración limitadas."""
+
+    jog_stopped = Signal()
+
+    def __init__(self, vfd, parent=None):
+        super().__init__(parent)
+        self.vfd = vfd
+        self._worker = None
+        self._close_after_worker = False
+        self.setWindowTitle("Prueba de giro M1 — limitada")
+        self.setFixedSize(500, 300)
+        self.setStyleSheet(DIALOG_STYLESHEET)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(9)
+
+        warning = QLabel(
+            "Prueba física: M1 gira hacia adelante a máximo 5 Hz. "
+            "El pulso termina al soltar o automáticamente después de 3 s. "
+            "Mantén despejada la zona y disponible el E-Stop cableado."
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet(f"color: {ERROR}; font-weight: bold;")
+        layout.addWidget(warning)
+
+        self.connection_label = QLabel()
+        self.connection_label.setWordWrap(True)
+        layout.addWidget(self.connection_label)
+        self._refresh_connection_status()
+
+        frequency = QDoubleSpinBox()
+        frequency.setRange(_M1_JOG_TEST_MAX_HZ, _M1_JOG_TEST_MAX_HZ)
+        frequency.setValue(_M1_JOG_TEST_MAX_HZ)
+        frequency.setSuffix(" Hz máximo")
+        frequency.setReadOnly(True)
+        layout.addWidget(frequency)
+
+        self.status_label = QLabel("Mantén pulsado para iniciar el giro.")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        controls = QHBoxLayout()
+        self.jog_button = QPushButton("MANTENER PARA GIRAR M1")
+        self.jog_button.setMinimumHeight(52)
+        self.jog_button.setStyleSheet(
+            "QPushButton { background-color: #B45309; color: white; "
+            "font-weight: bold; border: 2px solid #FBBF24; border-radius: 6px; }"
+            "QPushButton:pressed { background-color: #92400E; }"
+        )
+        self.jog_button.pressed.connect(self.start_jog)
+        self.jog_button.released.connect(self.stop_jog)
+
+        self.stop_button = QPushButton("STOP M1")
+        self.stop_button.setMinimumHeight(52)
+        self.stop_button.setStyleSheet(
+            "background-color: #B91C1C; color: white; font-weight: bold;"
+        )
+        self.stop_button.clicked.connect(self.stop_jog)
+        controls.addWidget(self.jog_button, 1)
+        controls.addWidget(self.stop_button)
+        layout.addLayout(controls)
+
+        self.close_button = QPushButton("CERRAR")
+        self.close_button.clicked.connect(self.close)
+        layout.addWidget(self.close_button)
+        self._update_controls()
+
+    def _refresh_connection_status(self):
+        connected = (
+            config.ENABLE_REAL_RS485_VFD
+            and self.vfd is not None
+            and not self.vfd.simulation_only
+            and self.vfd.instrument is not None
+        )
+        if connected:
+            self.connection_label.setText(
+                f"VFD físico conectado en {self.vfd.port}; esclavo M1 ID "
+                f"{config.SLAVE_ID_TAMBOR}."
+            )
+            self.connection_label.setStyleSheet(f"color: {SUCCESS};")
+        else:
+            self.connection_label.setText(
+                "VFD físico no conectado. Conecta los variadores desde CONFIG "
+                "y vuelve a abrir esta prueba. En modo simulación no se permite "
+                "simular la marcha."
+            )
+            self.connection_label.setStyleSheet(f"color: {ERROR};")
+        return connected
+
+    def _update_controls(self):
+        connected = self._refresh_connection_status()
+        busy = self._worker is not None
+        self.jog_button.setEnabled(connected and not busy)
+        self.stop_button.setEnabled(busy)
+        self.close_button.setEnabled(not busy)
+
+    def start_jog(self):
+        if self._worker is not None:
+            return
+        if not self._refresh_connection_status():
+            return
+        self.status_label.setText(
+            "Marcha limitada activa; suelta el botón o pulsa STOP para detener."
+        )
+        self.status_label.setStyleSheet(f"color: {WARNING};")
+        self._worker = _M1JogWorker(self.vfd, self)
+        self._worker.completed.connect(self._jog_completed)
+        self._worker.finished.connect(self._jog_finished)
+        self._update_controls()
+        self._worker.start()
+
+    def stop_jog(self):
+        if self._worker is not None:
+            self._worker.request_stop()
+            self.status_label.setText("Enviando STOP a M1…")
+            self.stop_button.setEnabled(False)
+
+    def _jog_completed(self, success, message):
+        self.status_label.setText(message)
+        self.status_label.setStyleSheet(
+            f"color: {SUCCESS if success else ERROR};"
+        )
+
+    def _jog_finished(self):
+        self._worker = None
+        self._update_controls()
+        self.jog_stopped.emit()
+        if self._close_after_worker:
+            self.close()
+
+    def event(self, event):
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self.stop_jog()
+        return super().event(event)
+
+    def closeEvent(self, event):
+        if self._worker is not None:
+            self._close_after_worker = True
+            self.stop_jog()
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
 class TestModeWindow(QDialog):
     """Reúne pruebas individuales y el inventario de componentes de la máquina."""
 
@@ -293,6 +517,9 @@ class TestModeWindow(QDialog):
         self._rs485_test_window = None
         self._ebyte_pt100_window = None
         self._waveshare_analog_window = None
+        self._hc2a_uart_window = None
+        self._m1_jog_window = None
+        self._close_after_jog = False
         self._gpio_test_window = None
         self._active_channel = None
         self._output_state_unknown = False
@@ -409,6 +636,12 @@ class TestModeWindow(QDialog):
         self.read_pt100_button = QPushButton("PT100 EBYTE")
         self.read_pt100_button.clicked.connect(self.open_ebyte_pt100_test)
         self.read_pt100_button.setMaximumWidth(105)
+        self.read_hc2a_button = QPushButton("HC2A UART")
+        self.read_hc2a_button.clicked.connect(self.open_hc2a_uart_test)
+        self.read_hc2a_button.setMaximumWidth(115)
+        self.read_m1_jog_button = QPushButton("GIRO M1 — 5 Hz")
+        self.read_m1_jog_button.clicked.connect(self.open_m1_jog_test)
+        self.read_m1_jog_button.setMaximumWidth(120)
         self.close_button = QPushButton("CERRAR")
         self.close_button.setStyleSheet(
             "QPushButton { background-color: #303740; border-color: #414B57; }"
@@ -417,6 +650,8 @@ class TestModeWindow(QDialog):
         buttons.addWidget(self.read_i2c_button)
         buttons.addWidget(self.read_rs485_button)
         buttons.addWidget(self.read_pt100_button)
+        buttons.addWidget(self.read_hc2a_button)
+        buttons.addWidget(self.read_m1_jog_button)
         buttons.addStretch()
         buttons.addWidget(self.close_button)
         layout.addLayout(buttons)
@@ -775,6 +1010,29 @@ class TestModeWindow(QDialog):
         self._ebyte_pt100_window.raise_()
         self._ebyte_pt100_window.activateWindow()
 
+    def open_hc2a_uart_test(self):
+        if self._hc2a_uart_window is None:
+            self._hc2a_uart_window = HC2AUARTWindow(self)
+        self._hc2a_uart_window.show()
+        self._hc2a_uart_window.raise_()
+        self._hc2a_uart_window.activateWindow()
+
+    def open_m1_jog_test(self):
+        if self._m1_jog_window is None:
+            parent_window = self.parent()
+            vfd = getattr(parent_window, "vfd", None)
+            self._m1_jog_window = M1JogTestWindow(vfd, self)
+            self._m1_jog_window.jog_stopped.connect(self._m1_jog_stopped)
+        self._m1_jog_window.show()
+        self._m1_jog_window.raise_()
+        self._m1_jog_window.activateWindow()
+
+    def _m1_jog_stopped(self):
+        if self._close_after_jog:
+            if self._m1_jog_window is not None:
+                self._m1_jog_window.close()
+            self.close()
+
     def open_waveshare_analog_test(self):
         if self._waveshare_analog_window is None:
             self._waveshare_analog_window = WaveshareAnalogWindow(self)
@@ -924,6 +1182,19 @@ class TestModeWindow(QDialog):
         if self._ss_worker is not None and self._ss_worker.isRunning():
             self.result_label.setText(
                 "Espera a que termine el cambio de S/S antes de cerrar."
+            )
+            event.ignore()
+            return
+
+        if (
+            self._m1_jog_window is not None
+            and self._m1_jog_window._worker is not None
+            and self._m1_jog_window._worker.isRunning()
+        ):
+            self._close_after_jog = True
+            self._m1_jog_window.stop_jog()
+            self.result_label.setText(
+                "Deteniendo M1 antes de cerrar las pruebas."
             )
             event.ignore()
             return

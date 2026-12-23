@@ -126,14 +126,17 @@ PCF8575_REGISTER_MASK = 0xFFFF
 PCF8575_SAFE_STATE = 0x0000
 PCF8575_RELAY_ACTIVE_LOW = False
 
-ENABLE_REAL_RS485_VFD = False
+# El puerto físico solo se abre por solicitud del operador; no inicia el VFD
+# automáticamente. La secuencia de proceso real permanece bloqueada aparte.
+ENABLE_REAL_RS485_VFD = True
 ENABLE_REAL_RS485_DAQ = True
 ENABLE_REAL_I2C_GPIO = True
 
 MQTT_BROKER = "sia.utalca.cl"
 MQTT_PORT = 1883
 MQTT_TELEMETRY_TOPIC = "sensores/liofilizadora/real"
-MQTT_PUBLISH_INTERVAL_MS = 5000
+MQTT_COMMAND_TOPIC = "app/liofilizadora/comandos"
+MQTT_PUBLISH_INTERVAL_MS = 60000
 MQTT_CREDENTIALS_FILE = os.path.join(
     os.path.expanduser("~"),
     ".config",
@@ -143,6 +146,10 @@ MQTT_CREDENTIALS_FILE = os.path.join(
 
 MODO_OPERACION_PRUEBAS = "PRUEBAS"
 MODO_OPERACION_REAL = "REAL"
+MQTT_MODE_CODES = {
+    MODO_OPERACION_PRUEBAS: 0,
+    MODO_OPERACION_REAL: 1,
+}
 PROCESS_MEASUREMENT_MAX_AGE_S = 5.0
 # Habilitar solo cuando el mapeo DAQ y los criterios de término de cada fase
 # hayan sido implementados y validados en la puesta en marcha.
@@ -441,6 +448,45 @@ PROCESS_CRITICAL_INPUTS_BY_PHASE = {
         "temp_enf1",
         "temp_enf2",
     ),
+}
+MQTT_ALARM_CODES = {
+    "OK": 0,
+    "TELEMETRIA_NO_VALIDADA": 1000,
+    "FALLA_COMUNICACION_MODBUS": 1100,
+    "FALLA_VARIADOR": 1200,
+    "VARIABLE_CRITICA_INVALIDA": 1300,
+    "ENCLAVAMIENTO_SEGURIDAD": 1400,
+    "FALLA_PRECHECK": 1500,
+    "FALLA_PROCESO": 1600,
+    "PARADA_EMERGENCIA": 1700,
+    "ALARMA_NO_CLASIFICADA": 1800,
+    "AVISO_NO_CRITICO": 1900,
+    "PRUEBA_MQTT": 9000,
+}
+MQTT_ALARM_CODE_DESCRIPTIONS = {
+    MQTT_ALARM_CODES["OK"]: "Sin alarma",
+    MQTT_ALARM_CODES["TELEMETRIA_NO_VALIDADA"]:
+        "Telemetría física incompleta o sin validar",
+    MQTT_ALARM_CODES["FALLA_COMUNICACION_MODBUS"]:
+        "Falla de comunicación RS485/Modbus",
+    MQTT_ALARM_CODES["FALLA_VARIADOR"]:
+        "Alarma o falla reportada por un variador",
+    MQTT_ALARM_CODES["VARIABLE_CRITICA_INVALIDA"]:
+        "Variable crítica ausente, inválida o vencida",
+    MQTT_ALARM_CODES["ENCLAVAMIENTO_SEGURIDAD"]:
+        "Enclavamiento de seguridad",
+    MQTT_ALARM_CODES["FALLA_PRECHECK"]:
+        "Falla de precheck/autodiagnóstico",
+    MQTT_ALARM_CODES["FALLA_PROCESO"]:
+        "Falla durante la secuencia de proceso",
+    MQTT_ALARM_CODES["PARADA_EMERGENCIA"]:
+        "Parada o emergencia solicitada",
+    MQTT_ALARM_CODES["ALARMA_NO_CLASIFICADA"]:
+        "Alarma alta no clasificada",
+    MQTT_ALARM_CODES["AVISO_NO_CRITICO"]:
+        "Aviso no crítico",
+    MQTT_ALARM_CODES["PRUEBA_MQTT"]:
+        "Mensaje MQTT de prueba; no es una alarma de planta",
 }
 RECETA_DEMO_RAPIDO = {
     EstadoLiofilizadora.PRE_CHECK: {"duracion_s": 5},

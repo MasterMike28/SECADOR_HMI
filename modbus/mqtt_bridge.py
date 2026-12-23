@@ -2,8 +2,11 @@
 """Publicación de telemetría de la HMI mediante MQTT."""
 
 import configparser
+import base64
+import binascii
 import json
 import logging
+import math
 import os
 import stat
 import uuid
@@ -22,10 +25,29 @@ else:
 
 
 class MqttBridge(QObject):
-    """Publica snapshots JSON; no recibe ni ejecuta comandos MQTT."""
+    """Publica telemetría y valida comandos recibidos sin ejecutarlos."""
 
     connection_changed = Signal(bool, str)
     publication_failed = Signal(str)
+    comando_remoto_recibido = Signal(dict)
+    comando_remoto_rechazado = Signal(str)
+
+    _COMMANDS_WITHOUT_VALUE = {
+        "INICIAR_CICLO",
+        "CONFIRMAR_ETAPA",
+        "STOP_EMERGENCIA",
+    }
+    _COMMAND_VALUE_LIMITS = {
+        "SET_M1": (0.0, 50.0),
+        "SET_M2": (0.0, 50.0),
+        "SET_TEMP": (-30.0, 40.0),
+    }
+    _CONSIGNA_COMMANDS = {
+        "freq_m1_hz": ("SET_M1", "sp_freq_m1_hz"),
+        "freq_m2_hz": ("SET_M2", "sp_freq_m2_hz"),
+        "temp_gas": ("SET_TEMP", "sp_temp_gas"),
+    }
+    _MAX_COMMAND_PAYLOAD_BYTES = 4096
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -105,6 +127,7 @@ class MqttBridge(QObject):
         client.reconnect_delay_set(min_delay=1, max_delay=30)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
+        client.on_message = self._on_message
 
         try:
             client.connect_async(
@@ -134,6 +157,142 @@ class MqttBridge(QObject):
             else f"Conexión MQTT rechazada: {reason_code}"
         )
         self.connection_changed.emit(self._connected, message)
+        if self._connected:
+            result, _message_id = _client.subscribe(
+                config.MQTT_COMMAND_TOPIC,
+                qos=0,
+            )
+            if result != mqtt.MQTT_ERR_SUCCESS:
+                error = (
+                    "No se pudo suscribir al topic de comandos MQTT "
+                    f"(código {result})."
+                )
+                logging.warning(error)
+                self.comando_remoto_rechazado.emit(error)
+            else:
+                logging.info(
+                    "Suscrito a comandos MQTT en %s.",
+                    config.MQTT_COMMAND_TOPIC,
+                )
+
+    @classmethod
+    def _decode_command_payload(cls, payload):
+        if not isinstance(payload, (bytes, bytearray)):
+            raise ValueError("El payload debe ser bytes.")
+        if len(payload) > cls._MAX_COMMAND_PAYLOAD_BYTES:
+            raise ValueError("El payload excede el tamaño permitido.")
+
+        try:
+            decoded = json.loads(bytes(payload).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("El payload no contiene JSON UTF-8 válido.") from exc
+
+        if isinstance(decoded, dict) and "data" in decoded:
+            encoded = decoded["data"]
+            if not isinstance(encoded, str):
+                raise ValueError("El campo data Base64 debe ser texto.")
+            try:
+                payload = base64.b64decode(encoded, validate=True)
+                if len(payload) > cls._MAX_COMMAND_PAYLOAD_BYTES:
+                    raise ValueError("El contenido Base64 excede el tamaño permitido.")
+                decoded = json.loads(payload.decode("utf-8"))
+            except (
+                binascii.Error,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+            ) as exc:
+                raise ValueError(
+                    "El campo data no contiene JSON Base64 válido."
+                ) from exc
+
+        if not isinstance(decoded, dict):
+            raise ValueError("El comando debe ser un objeto JSON.")
+
+        if decoded.get("tipo") == "consigna":
+            variable = decoded.get("variable")
+            if not isinstance(variable, str):
+                raise ValueError("Falta la variable de la consigna.")
+            variable = variable.strip()
+            mapping = cls._CONSIGNA_COMMANDS.get(variable)
+            if mapping is None:
+                raise ValueError(
+                    f"Consigna {variable!r}: consigna no soportada todavía."
+                )
+            command, setpoint_key = mapping
+            normalized = cls._validated_numeric_command(
+                command,
+                decoded.get("valor"),
+            )
+            normalized.update(
+                {
+                    "tipo": "consigna",
+                    "variable": variable,
+                    "setpoint": setpoint_key,
+                }
+            )
+            return normalized
+
+        command = decoded.get(
+            "comando",
+            decoded.get("command", decoded.get("cmd")),
+        )
+        if not isinstance(command, str):
+            raise ValueError("Falta el nombre del comando.")
+        command = command.strip().upper()
+
+        if command in {"RELE_ON", "RELE_OFF"}:
+            bit = decoded.get("bit")
+            if isinstance(bit, bool) or not isinstance(bit, int) or not 0 <= bit <= 8:
+                raise ValueError("El bit del relé debe ser un entero entre 0 y 8.")
+            return {"comando": command, "bit": bit}
+
+        normalized = {"comando": command}
+        if command in cls._COMMANDS_WITHOUT_VALUE:
+            return normalized
+
+        if command in cls._COMMAND_VALUE_LIMITS:
+            return cls._validated_numeric_command(
+                command,
+                decoded.get("valor", decoded.get("value")),
+            )
+
+        raise ValueError(f"Comando no reconocido: {command or '(vacío)'}.")
+
+    @classmethod
+    def _validated_numeric_command(cls, command, value):
+        if isinstance(value, bool):
+            raise ValueError(f"{command} requiere un valor numérico.")
+        try:
+            numeric_value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{command} requiere un valor numérico.") from exc
+        if not math.isfinite(numeric_value):
+            raise ValueError(f"{command} requiere un valor finito.")
+        minimum, maximum = cls._COMMAND_VALUE_LIMITS[command]
+        if not minimum <= numeric_value <= maximum:
+            units = " °C" if command == "SET_TEMP" else " Hz"
+            raise ValueError(
+                f"{command} debe estar entre {minimum:g} y "
+                f"{maximum:g}{units}."
+            )
+        return {"comando": command, "valor": numeric_value}
+
+    def _on_message(self, _client, _userdata, message):
+        if message.topic != config.MQTT_COMMAND_TOPIC:
+            return
+        if getattr(message, "retain", False):
+            reason = "Comando retenido rechazado; envía comandos sin retain."
+            logging.warning(reason)
+            self.comando_remoto_rechazado.emit(reason)
+            return
+        try:
+            command = self._decode_command_payload(message.payload)
+        except ValueError as exc:
+            logging.warning("Comando MQTT rechazado: %s", exc)
+            self.comando_remoto_rechazado.emit(str(exc))
+            return
+        command["topic"] = message.topic
+        self.comando_remoto_recibido.emit(command)
 
     def _on_disconnect(
         self,

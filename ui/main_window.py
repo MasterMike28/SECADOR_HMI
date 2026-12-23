@@ -2,6 +2,7 @@
 import logging
 from collections import deque
 from datetime import datetime
+import uuid
 from serial.tools import list_ports
 
 from PySide6.QtWidgets import (
@@ -407,6 +408,8 @@ class MainWindow(QMainWindow):
         self._mqtt_stop_worker = None
         self._operation_dialog = None
         self._mqtt_status = "Iniciando"
+        self._last_remote_command = "Ninguno"
+        self._mqtt_setpoints = {}
         self.vfd_telemetry = {
             config.SLAVE_ID_TAMBOR: {
                 "online": False, "status": None, "freq_hz": None,
@@ -437,6 +440,12 @@ class MainWindow(QMainWindow):
         self.mqtt_bridge.publication_failed.connect(
             self._mqtt_publication_failed
         )
+        self.mqtt_bridge.comando_remoto_recibido.connect(
+            self._remote_command_received
+        )
+        self.mqtt_bridge.comando_remoto_rechazado.connect(
+            self._remote_command_rejected
+        )
         self.worker = LiofilizadoraWorker(
             outputs=self.hardware_outputs,
             vfd=self.vfd,
@@ -453,6 +462,7 @@ class MainWindow(QMainWindow):
         self.test_mode_window = None
         self._alarm_records = deque(maxlen=2000)
         self._history_records = deque(maxlen=5000)
+        self._remote_command_records = deque(maxlen=100)
         self._next_alarm_id = 1
         self._last_recorded_state = None
         self._record_history(
@@ -551,14 +561,17 @@ class MainWindow(QMainWindow):
         footer_layout.setContentsMargins(8, 6, 8, 6)
         footer_layout.setSpacing(6)
 
-        self.btn_iniciar = QPushButton("INICIAR PROCESO")
+        self.btn_iniciar = QPushButton("ENVIAR PRUEBA NUMÉRICA")
         self.btn_iniciar.setMinimumHeight(48)
         self.btn_iniciar.setStyleSheet(
             "font-size: 15px; font-weight: bold; background-color: #059669; "
             "color: white; border: 2px solid #34D399; border-radius: 7px; "
             "padding: 0 12px;"
         )
-        self.btn_iniciar.setToolTip("Iniciar el ciclo de proceso")
+        self.btn_iniciar.setToolTip(
+            "Publica una muestra MQTT con valores numéricos simulados; "
+            "no inicia actuadores."
+        )
         self.btn_iniciar.clicked.connect(self.iniciar_proceso_secado)
 
         self.btn_stop = QPushButton("PARADA DE EMERGENCIA")
@@ -646,6 +659,13 @@ class MainWindow(QMainWindow):
                 "Detén el proceso antes de cambiar el puerto RS485.",
             )
             return
+        if self._m1_jog_test_running():
+            QMessageBox.warning(
+                self,
+                "Prueba de giro activa",
+                "Detén M1 antes de cambiar el puerto o la conexión RS485.",
+            )
+            return
         dialogo = ConfigDialog(self)
         result = dialogo.exec()
         if result == 2:
@@ -709,11 +729,12 @@ class MainWindow(QMainWindow):
         selected_mode = self.selector_modo.itemData(index)
         if selected_mode == self.operation_mode:
             return
-        if self.worker.isRunning():
+        if self.worker.isRunning() or self._m1_jog_test_running():
             QMessageBox.warning(
                 self,
-                "Proceso en ejecución",
-                "No se puede cambiar el modo mientras el worker está activo.",
+                "Operación en ejecución",
+                "No se puede cambiar el modo mientras el proceso o la prueba "
+                "de giro M1 están activos.",
             )
             self._restore_mode_selection()
             return
@@ -736,8 +757,17 @@ class MainWindow(QMainWindow):
         self._record_history("Modo", f"Modo de operación: {selected_mode}")
         if selected_mode == config.MODO_OPERACION_REAL:
             self.lbl_estado_proceso.setText("●  REAL — PRECHECK REQUERIDO")
+            self.btn_iniciar.setText("INICIAR CICLO REAL")
+            self.btn_iniciar.setToolTip(
+                "Iniciar el ciclo real después de superar el precheck."
+            )
         else:
             self.lbl_estado_proceso.setText("●  PRUEBAS / SIMULACIÓN")
+            self.btn_iniciar.setText("ENVIAR PRUEBA NUMÉRICA")
+            self.btn_iniciar.setToolTip(
+                "Publicar una muestra MQTT con números simulados; "
+                "no inicia actuadores."
+            )
 
     def _restore_mode_selection(self):
         index = self.selector_modo.findData(self.operation_mode)
@@ -745,12 +775,38 @@ class MainWindow(QMainWindow):
         self.selector_modo.setCurrentIndex(index)
         self.selector_modo.blockSignals(False)
 
+    def _m1_jog_test_running(self):
+        test_window = self.test_mode_window
+        jog_window = (
+            test_window._m1_jog_window
+            if test_window is not None
+            else None
+        )
+        worker = jog_window._worker if jog_window is not None else None
+        return worker is not None and worker.isRunning()
+
     def abrir_control_motor(self):
+        if self._m1_jog_test_running():
+            QMessageBox.warning(
+                self,
+                "Prueba de giro activa",
+                "Espera a que M1 se detenga antes de abrir otro control de motor.",
+            )
+            return
         if self.worker.isRunning():
             QMessageBox.warning(
                 self,
                 "Proceso en ejecución",
                 "El control manual está bloqueado durante la receta.",
+            )
+            return
+        if self.operation_mode == config.MODO_OPERACION_PRUEBAS:
+            QMessageBox.information(
+                self,
+                "Prueba de giro limitada",
+                "En PRUEBAS usa el botón GIRO M1 — 5 Hz. El control manual "
+                "general queda bloqueado para evitar consignas sin límite "
+                "de prueba.",
             )
             return
         dialogo = ControlMotorDialog(self)
@@ -867,6 +923,69 @@ class MainWindow(QMainWindow):
     def _mqtt_publication_failed(self, message):
         logging.warning("MQTT: %s", message)
 
+    def _remote_command_received(self, command):
+        name = command["comando"]
+        value = command.get("valor")
+        if command.get("tipo") == "consigna":
+            summary = (
+                f"Consigna {command['variable']} = {value:g}; "
+                "pendiente, no aplicada"
+            )
+        elif name in ("SET_M1", "SET_M2", "SET_TEMP") and value is not None:
+            setpoint_key = {
+                "SET_M1": "sp_freq_m1_hz",
+                "SET_M2": "sp_freq_m2_hz",
+                "SET_TEMP": "sp_temp_gas",
+            }[name]
+            summary = f"{name} = {value:g}; pendiente, no aplicada"
+            self._mqtt_setpoints[setpoint_key] = value
+        elif name in ("RELE_ON", "RELE_OFF"):
+            summary = f"{name} bit {command['bit']}; solo recibido, no ejecutado"
+        else:
+            summary = name if value is None else f"{name} = {value:g}"
+
+        if command.get("tipo") == "consigna":
+            self._mqtt_setpoints[command["setpoint"]] = value
+        self._last_remote_command = summary
+        self._remote_command_records.append({
+            "timestamp": self._event_timestamp(),
+            "topic": command.get("topic", config.MQTT_COMMAND_TOPIC),
+            "command": name,
+            "variable": command.get("variable", ""),
+            "value": value,
+            "bit": command.get("bit"),
+            "result": (
+                "Pendiente; no aplicada"
+                if "pendiente" in summary
+                else "Recibido; hardware no accionado"
+            ),
+        })
+        logging.info(
+            "Comando MQTT recibido para prueba (sin accionar hardware): %s",
+            summary,
+        )
+        self._record_history(
+            "MQTT RX — PENDIENTE" if "pendiente" in summary else "MQTT RX — SOLO PRUEBA",
+            f"Recibido {summary}; no se accionó hardware.",
+        )
+
+    def _remote_command_rejected(self, reason):
+        self._last_remote_command = f"Rechazado: {reason}"
+        self._remote_command_records.append({
+            "timestamp": self._event_timestamp(),
+            "topic": config.MQTT_COMMAND_TOPIC,
+            "command": "RECHAZADO",
+            "variable": "",
+            "value": str(reason),
+            "bit": None,
+            "result": "Mensaje inválido; no ejecutado",
+        })
+        logging.warning("MQTT RX: %s", reason)
+        self._record_history(
+            "MQTT RX — RECHAZADO",
+            f"{reason}; no se ejecutó ninguna acción.",
+        )
+
     def _mqtt_telemetry_snapshot(self):
         process_names = (
             "temp_prod",
@@ -924,7 +1043,11 @@ class MainWindow(QMainWindow):
             if record["severity"] == "ALTA" and not record["acknowledged"]
         ]
         if outstanding_alarms:
-            alarm = outstanding_alarms[-1]["message"]
+            alarm_text = outstanding_alarms[-1]["message"]
+            alarm_code = outstanding_alarms[-1].get(
+                "mqtt_code",
+                self._mqtt_alarm_code(alarm_text, "ALTA"),
+            )
         elif not all(
             self.vfd_telemetry[slave_id].get("online")
             and not self.vfd_telemetry[slave_id].get("simulado")
@@ -933,7 +1056,8 @@ class MainWindow(QMainWindow):
                 config.SLAVE_ID_VENTILADOR,
             )
         ):
-            alarm = "SIN_VALIDAR: telemetría física incompleta"
+            alarm_text = "SIN_VALIDAR: telemetría física incompleta"
+            alarm_code = config.MQTT_ALARM_CODES["TELEMETRIA_NO_VALIDADA"]
         else:
             vfd_faults = [
                 f"M{index}: {self._vfd_status_text(telemetry)}"
@@ -946,12 +1070,67 @@ class MainWindow(QMainWindow):
                 )
                 if telemetry.get("status") not in (0, None)
             ]
-            alarm = "; ".join(vfd_faults) if vfd_faults else "OK"
+            alarm_text = "; ".join(vfd_faults) if vfd_faults else "OK"
+            alarm_code = self._mqtt_alarm_code(alarm_text)
+
+        state = self.worker.estado_actual
+        recipe = config.RECETA_DEFAULT.get(state, {})
+        setpoints = {
+            "sp_presion_mbar": recipe.get("presion_objetivo_mbar"),
+            "sp_temp_gas": recipe.get("temperatura_gas_objetivo_c"),
+            "sp_humedad_hr": recipe.get(
+                "humedad_relativa_objetivo_percent"
+            ),
+            "sp_oxigeno_pct": recipe.get("oxigeno_max_percent"),
+            "sp_freq_m1_hz": recipe.get("frecuencia_m1_hz"),
+            "sp_freq_m2_hz": recipe.get(
+                "frecuencia_m2_hz",
+                recipe.get("frecuencia_m2_inicio_hz"),
+            ),
+        }
+        setpoint_quality = {}
+        for key, value in setpoints.items():
+            if value is not None:
+                setpoint_quality[key] = "receta"
+        for key, value in self._mqtt_setpoints.items():
+            setpoints[key] = value
+            setpoint_quality[key] = "consigna_pendiente_no_aplicada"
+        quality.update(setpoint_quality)
+        valid_quality = {"valido", "simulado"}
+        valid_variable_count = sum(
+            isinstance(process_values.get(key), (int, float))
+            and not isinstance(process_values.get(key), bool)
+            and quality.get(key) in valid_quality
+            for key in (
+                "temp_prod",
+                "temp_gas",
+                "temp_enf1",
+                "temp_enf2",
+                "presion_mbar",
+                "oxigeno_pct",
+                "humedad_hr",
+            )
+        )
+        valid_variable_count += sum(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and quality.get(key) in valid_quality
+            for key, value in (
+                ("freq_m1_hz", freq_m1),
+                ("freq_m2_hz", freq_m2),
+            )
+        )
+        state_code = getattr(state, "value", 255)
+        if not isinstance(state_code, int):
+            state_code = 255
+        mode_code = config.MQTT_MODE_CODES.get(self.operation_mode, 255)
 
         return {
             "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "modo": self.operation_mode,
-            "estado": getattr(self.worker.estado_actual, "name", "DESCONOCIDO"),
+            "modo": mode_code,
+            "modo_texto": self.operation_mode,
+            "estado": state_code,
+            "estado_texto": getattr(state, "name", "DESCONOCIDO"),
             "temp_prod": process_values["temp_prod"],
             "temp_gas": process_values["temp_gas"],
             "temp_enf1": process_values["temp_enf1"],
@@ -962,9 +1141,48 @@ class MainWindow(QMainWindow):
             "freq_m1_hz": freq_m1,
             "freq_m2_hz": freq_m2,
             "reles_mask": relay_mask,
-            "alarma": alarm,
+            "alarma": alarm_code,
+            "alarma_texto": alarm_text,
             "calidad": quality,
+            **setpoints,
+            "n_variables_validas": valid_variable_count,
         }
+
+    @staticmethod
+    def _mqtt_alarm_code(message, severity=None):
+        text = str(message or "").strip().casefold()
+        if not text or text in ("ok", "sin alarma"):
+            return config.MQTT_ALARM_CODES["OK"]
+        if any(
+            marker in text
+            for marker in (
+                "prueba_mqtt",
+                "prueba_numerica",
+                "prueba numerica",
+            )
+        ):
+            return config.MQTT_ALARM_CODES["PRUEBA_MQTT"]
+        if "sin validar" in text or "telemetría física incompleta" in text:
+            return config.MQTT_ALARM_CODES["TELEMETRIA_NO_VALIDADA"]
+        if any(term in text for term in ("sin comunicación", "rs485", "modbus")):
+            return config.MQTT_ALARM_CODES["FALLA_COMUNICACION_MODBUS"]
+        if any(term in text for term in ("vfd", "variador", "subtensión", "estado/alarma")):
+            return config.MQTT_ALARM_CODES["FALLA_VARIADOR"]
+        if "variable" in text and any(
+            term in text for term in ("crítica", "ausente", "inválida", "vencida")
+        ):
+            return config.MQTT_ALARM_CODES["VARIABLE_CRITICA_INVALIDA"]
+        if any(term in text for term in ("interlock", "enclavamiento", "puerta abierta")):
+            return config.MQTT_ALARM_CODES["ENCLAVAMIENTO_SEGURIDAD"]
+        if any(term in text for term in ("precheck", "autodiagnóstico")):
+            return config.MQTT_ALARM_CODES["FALLA_PRECHECK"]
+        if any(term in text for term in ("emergencia", "parada solicitada")):
+            return config.MQTT_ALARM_CODES["PARADA_EMERGENCIA"]
+        if any(term in text for term in ("falla de proceso", "falló", "fallo en")):
+            return config.MQTT_ALARM_CODES["FALLA_PROCESO"]
+        if severity == "ALTA":
+            return config.MQTT_ALARM_CODES["ALARMA_NO_CLASIFICADA"]
+        return config.MQTT_ALARM_CODES["AVISO_NO_CRITICO"]
 
     def _publish_mqtt_telemetry(self):
         try:
@@ -1138,7 +1356,10 @@ class MainWindow(QMainWindow):
         state = getattr(self.worker.estado_actual, "name", "DESCONOCIDO")
         severity = (
             "ALTA"
-            if any(term in message.lower() for term in ("falla", "emergencia", "interlock"))
+            if any(
+                term in message.lower()
+                for term in ("fall", "emergencia", "interlock", "enclavamiento")
+            )
             else "AVISO"
         )
         if severity == "ALTA":
@@ -1149,6 +1370,7 @@ class MainWindow(QMainWindow):
             "severity": severity,
             "state": state,
             "message": str(message),
+            "mqtt_code": self._mqtt_alarm_code(message, severity),
             "acknowledged": False,
         }
         self._next_alarm_id += 1
@@ -1176,6 +1398,7 @@ class MainWindow(QMainWindow):
             ("Sistema", "Aplicación", config.APP_NAME, ""),
             ("Sistema", "Versión", config.APP_VERSION, ""),
             ("Sistema", "MQTT", self._mqtt_status, ""),
+            ("Sistema", "Último comando MQTT", self._last_remote_command, ""),
             ("Sistema", "Actualización HMI", config.REFRESH_TIME, "ms"),
             ("Proceso", "Estado", self.lbl_estado_proceso.text().removeprefix("Estado: "), ""),
             ("Proceso", "En ejecución", self.worker.ejecutando, ""),
@@ -1189,6 +1412,7 @@ class MainWindow(QMainWindow):
             ("Modbus", "RS485 DAQ físico habilitado", config.ENABLE_REAL_RS485_DAQ, ""),
             ("I2C", "Salidas físicas habilitadas", config.ENABLE_REAL_I2C_GPIO, ""),
         ]
+        rows.extend(self._remote_command_variable_rows())
 
         for slave_id, name in (
             (config.SLAVE_ID_TAMBOR, "Tambor"),
@@ -1271,17 +1495,30 @@ class MainWindow(QMainWindow):
 
         return rows
 
+    def _remote_command_variable_rows(self):
+        rows = [
+            ("MQTT RX", "Modo de operación", self.operation_mode, ""),
+            ("MQTT RX", "Topic de recepción", config.MQTT_COMMAND_TOPIC, ""),
+            ("MQTT RX", "Último comando", self._last_remote_command, ""),
+        ]
+        for index, record in enumerate(
+            reversed(self._remote_command_records),
+            start=1,
+        ):
+            group = f"MQTT RX #{index}"
+            rows.extend([
+                (group, "Hora", record["timestamp"], ""),
+                (group, "Topic", record["topic"], ""),
+                (group, "Comando", record["command"], ""),
+                (group, "Variable", record["variable"], ""),
+                (group, "Valor / detalle", record["value"], ""),
+                (group, "Bit de relé", record["bit"], ""),
+                (group, "Resultado", record["result"], ""),
+            ])
+        return rows
+
     def iniciar_proceso_secado(self):
         if not self.worker.isRunning():
-            if self.operation_mode != config.MODO_OPERACION_REAL:
-                QMessageBox.information(
-                    self,
-                    "Modo de pruebas",
-                    "PRUEBAS / SIMULACIÓN no inicia el proceso ni acciona "
-                    "salidas automáticamente. Usa PRUEBAS para validar "
-                    "dispositivos individualmente.",
-                )
-                return
             if (
                 self._prepare_relay_test_worker is not None
                 and self._prepare_relay_test_worker.isRunning()
@@ -1295,8 +1532,90 @@ class MainWindow(QMainWindow):
                     "Cierra PRUEBAS antes de iniciar la secuencia de proceso.",
                 )
                 return
+            if self.operation_mode == config.MODO_OPERACION_PRUEBAS:
+                self._send_mqtt_test_message()
+                return
+            if self.operation_mode != config.MODO_OPERACION_REAL:
+                QMessageBox.warning(
+                    self,
+                    "Modo no válido",
+                    f"Modo de operación desconocido: {self.operation_mode}",
+                )
+                return
             self._record_history("Operación", "Inicio de proceso solicitado")
             self.worker.start()
+
+    def _send_mqtt_test_message(self):
+        payload = self._mqtt_telemetry_snapshot()
+        simulated_values = {
+            "temp_prod": -12.4,
+            "temp_gas": -5.1,
+            "temp_enf1": -22.0,
+            "temp_enf2": -18.5,
+            "presion_mbar": 1012.5,
+            "oxigeno_pct": 0.85,
+            "humedad_hr": 24.0,
+            "freq_m1_hz": 12.0,
+            "freq_m2_hz": 35.0,
+            "sp_presion_mbar": 6.11,
+            "sp_temp_gas": -5.0,
+            "sp_humedad_hr": 15.0,
+            "sp_oxigeno_pct": 1.12,
+            "sp_freq_m1_hz": 12.0,
+            "sp_freq_m2_hz": 35.0,
+        }
+        payload.update(simulated_values)
+        quality = payload.setdefault("calidad", {})
+        quality.update({name: "simulado" for name in simulated_values})
+        payload.update(
+            {
+                "id_prueba": uuid.uuid4().hex,
+                "tipo_mensaje": "PRUEBA_MQTT_NUMERICA",
+                "prueba": True,
+                "modo": config.MQTT_MODE_CODES[config.MODO_OPERACION_PRUEBAS],
+                "modo_texto": config.MODO_OPERACION_PRUEBAS,
+                "estado": int(config.EstadoLiofilizadora.IDLE),
+                "estado_texto": "PRUEBA_MQTT",
+                "alarma": config.MQTT_ALARM_CODES["PRUEBA_MQTT"],
+                "alarma_texto": "PRUEBA_NUMERICA - NO ES DATO DE PLANTA",
+                "n_variables_validas": 9,
+            }
+        )
+        try:
+            accepted = self.mqtt_bridge.publicar_telemetria(payload)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            logging.exception("Falló la publicación de prueba MQTT.")
+            QMessageBox.warning(
+                self,
+                "Prueba MQTT",
+                f"No se pudo preparar el mensaje de prueba: {exc}",
+            )
+            self._record_history("MQTT", "Falló la preparación del mensaje de prueba")
+            return
+
+        if accepted:
+            QMessageBox.information(
+                self,
+                "Prueba MQTT",
+                "El cliente MQTT aceptó la publicación con valores "
+                "numéricos simulados en "
+                f"{config.MQTT_TELEMETRY_TOPIC}.\n\n"
+                "Esto confirma que se encoló para envío, no que el servidor "
+                "ya la haya recibido. Verifica el topic en el servidor. "
+                "El mensaje lleva la marca PRUEBA_MQTT_NUMERICA.",
+            )
+            self._record_history(
+                "MQTT",
+                "Publicación de prueba aceptada por el cliente MQTT",
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "Prueba MQTT no enviada",
+                "El cliente MQTT no está conectado o rechazó la publicación.\n"
+                f"Estado: {self._mqtt_status}",
+            )
+            self._record_history("MQTT", "Publicación de prueba no aceptada")
 
     def actualizar_mediciones_proceso(self, measurements):
         """Publica una muestra física validada para el precheck y MQTT."""
